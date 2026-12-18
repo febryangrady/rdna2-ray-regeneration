@@ -1,0 +1,2294 @@
+diff --git a/apps/pengvin/src/run/driver.rs b/apps/pengvin/src/run/driver.rs
+index 92dcdc0..bfd6bc1 100644
+--- a/apps/pengvin/src/run/driver.rs
++++ b/apps/pengvin/src/run/driver.rs
+@@ -47,7 +47,10 @@ pub struct Driver {
+ 
+ impl Driver {
+     pub fn supports_ray_regeneration(&self, gpus: &[Gpu]) -> bool {
+-        self.family == Family::Radv && gpus.iter().any(rdna4)
++        let rdna2_enabled = std::env::var_os("PENGVIN_RR_RDNA2")
++            .is_none_or(|v| v != "0");
++        self.family == Family::Radv
++            && (gpus.iter().any(rdna4) || (rdna2_enabled && gpus.iter().any(rdna2_or_3)))
+     }
+ 
+     pub fn choose(settings: &Settings, gpus: &[Gpu]) -> Self {
+diff --git a/apps/pengvin/src/setup/rr/commands.hpp b/apps/pengvin/src/setup/rr/commands.hpp
+index 6f84485..2f5d0da 100644
+--- a/apps/pengvin/src/setup/rr/commands.hpp
++++ b/apps/pengvin/src/setup/rr/commands.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "dx12.hpp"
++#include <cstdlib>
+ 
+ namespace rr {
+ inline void WIN dispatch(List *list, u32 x, u32 y, u32 z) {
+@@ -114,6 +115,58 @@ inline Device::Device(VkPhysicalDevice gpu, VkDevice vk) : vk(vk), list{nullptr,
+     vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
+     push = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(vk, "vkCmdPushDescriptorSetKHR"));
+     if (!push) throw std::runtime_error("No push descriptors");
++
++    u32 extCount = 0;
++    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extCount, nullptr);
++    std::vector<VkExtensionProperties> exts(extCount);
++    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extCount, exts.data());
++    auto hasExt = [&](const char *name) {
++        for (const auto &e : exts)
++            if (std::strcmp(e.extensionName, name) == 0) return true;
++        return false;
++    };
++    const char *envMode = std::getenv("PENGVIN_RR_MODE");
++    const char *envRdna2 = std::getenv("PENGVIN_RR_RDNA2");
++    bool forceSoft = envMode && (std::strcmp(envMode, "f32") == 0 || std::strcmp(envMode, "dot2") == 0 ||
++                                 std::strcmp(envMode, "int8") == 0);
++    if (!forceSoft && hasExt("VK_EXT_shader_float8") && hasExt("VK_KHR_cooperative_matrix")) {
++        mode = Mode::NativeFp8;
++    } else if ((!envMode || std::strcmp(envMode, "int8") == 0) &&
++               hasExt("VK_KHR_shader_integer_dot_product")) {
++        mode = Mode::SoftInt8;
++    } else if ((!envMode || std::strcmp(envMode, "dot2") == 0) &&
++               hasExt("VK_VALVE_shader_mixed_float_dot_product")) {
++        mode = Mode::SoftDot2;
++    } else {
++        mode = Mode::SoftF32;
++    }
++    if (envRdna2 || envMode) {
++        const char *mname = mode == Mode::NativeFp8 ? "native_fp8"
++                          : mode == Mode::SoftInt8  ? "soft_int8"
++                          : mode == Mode::SoftDot2  ? "soft_dot2"
++                                                    : "soft_f32";
++        std::fprintf(stderr, "[pengvin_rr] shader mode: %s\n", mname);
++    }
++
++    const char *envProf = std::getenv("PENGVIN_RR_PROFILE");
++    if (envProf && envProf[0] && envProf[0] != '0') {
++        VkPhysicalDeviceProperties props{};
++        vkGetPhysicalDeviceProperties(gpu, &props);
++        if (props.limits.timestampComputeAndGraphics && props.limits.timestampPeriod > 0.0f) {
++            timestampNs = double(props.limits.timestampPeriod);
++            VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
++            qci.queryCount = kMaxProfileQueries;
++            profile = true;
++            for (auto &q : queryPools) {
++                if (vkCreateQueryPool(vk, &qci, nullptr, &q) != VK_SUCCESS) {
++                    profile = false;
++                    break;
++                }
++            }
++        }
++    }
++
+     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+     info.magFilter = info.minFilter = VK_FILTER_LINEAR;
+     info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+diff --git a/apps/pengvin/src/setup/rr/denoiser.cpp b/apps/pengvin/src/setup/rr/denoiser.cpp
+index bb695bd..75b5ee4 100644
+--- a/apps/pengvin/src/setup/rr/denoiser.cpp
++++ b/apps/pengvin/src/setup/rr/denoiser.cpp
+@@ -162,6 +162,56 @@ struct Context {
+     void recordValidated(VkCommandBuffer cmd, const Frame &frame, const Commands &commands) noexcept {
+         device.prepare(cmd);
+         barrier(cmd);
++        VkQueryPool qpool = VK_NULL_HANDLE;
++        u32 qidx = 0;
++        std::vector<std::string> *labels = nullptr;
++        std::vector<std::array<u32, 3>> *dims = nullptr;
++        if (device.profile) {
++            u32 slot = u32(device.profileFrame % Device::kProfileRings);
++            qpool = device.queryPools[slot];
++            labels = &device.queryLabels[slot];
++            dims = &device.queryDims[slot];
++            if (device.profileFrame >= Device::kProfileRings && (device.profileFrame % 60 == 30) && !labels->empty()) {
++                u32 qcount = u32(labels->size() * 2);
++                std::vector<u64> ts(qcount);
++                if (vkGetQueryPoolResults(device.vk, qpool, 0, qcount, qcount * sizeof(u64), ts.data(), sizeof(u64),
++                                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++                    const char *sigName = signal == Signal::Reflections ? "Reflections"
++                                        : signal == Signal::Diffuse     ? "Diffuse"
++                                                                        : "Shadows";
++                    double totalMs = 0.0;
++                    double wmmaMs = 0.0;
++                    std::fprintf(stderr, "\n[pengvin_rr PROFILE] signal=%s size=%ux%u mode=%s frame=%llu passes=%zu\n",
++                                 sigName, size.width, size.height,
++                                 device.mode == Mode::NativeFp8 ? "native_fp8"
++                                 : device.mode == Mode::SoftInt8 ? "soft_int8"
++                                 : device.mode == Mode::SoftDot2 ? "soft_dot2" : "soft_f32",
++                                 (unsigned long long)device.profileFrame, labels->size());
++                    for (size_t i = 0; i < labels->size(); ++i) {
++                        double ms = double(ts[2 * i + 1] - ts[2 * i]) * device.timestampNs * 1e-6;
++                        totalMs += ms;
++                        const auto &nm = (*labels)[i];
++                        bool isWmma = nm.find("tile_0") != std::string::npos ||
++                                      nm == "mld_base_v0_wmma_fp8_down_0" || nm == "mld_base_v0_wmma_fp8_down_1" ||
++                                      nm == "mld_base_v0_wmma_fp8_down_2" || nm == "mld_base_v0_wmma_fp8_down_3" ||
++                                      nm == "mld_base_v0_wmma_fp8_up_0" || nm == "mld_base_v0_wmma_fp8_up_1" ||
++                                      nm == "mld_base_v0_wmma_fp8_up_2" || nm == "mld_base_v0_wmma_fp8_up_3";
++                        if (isWmma) wmmaMs += ms;
++                        auto d = (*dims)[i];
++                        std::fprintf(stderr, "  [%02zu] %-40s (%3u,%3u,%2u) : %6.3f ms%s\n",
++                                     i, nm.c_str(), d[0], d[1], d[2], ms, isWmma ? " [WMMA]" : "");
++                    }
++                    double spanMs = double(ts[qcount - 1] - ts[0]) * device.timestampNs * 1e-6;
++                    std::fprintf(stderr, "  TOTAL sum=%.3f ms (WMMA=%.3f ms, other=%.3f ms), span=%.3f ms\n",
++                                 totalMs, wmmaMs, totalMs - wmmaMs, spanMs);
++                    std::fflush(stderr);
++                }
++            }
++            labels->clear();
++            dims->clear();
++            vkCmdResetQueryPool(cmd, qpool, 0, Device::kMaxProfileQueries);
++            device.profileFrame++;
++        }
+         Descriptors guides;
+         for (u32 i = 0; i < 7; ++i)
+             guides.images[i] = {nullptr, frame.inputs[i], VK_IMAGE_LAYOUT_GENERAL};
+@@ -174,8 +224,15 @@ struct Context {
+             signal == Signal::Reflections ? float(frame.reset) : frame.projection[10], frame.projection[14],
+             frame.previousZ[0], frame.previousZ[1], frame.previousZ[2], frame.previousZ[3]};
+         vkCmdPushConstants(cmd, prepare.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(projection), projection);
+-        vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+-        commands.record(cmd, device.push, device.sampler);
++        u32 px = (size.width + 7) / 8, py = (size.height + 7) / 8;
++        if (qpool) {
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, qidx++);
++            labels->push_back("pengvin_prepare");
++            dims->push_back({px, py, 1});
++        }
++        vkCmdDispatch(cmd, px, py, 1);
++        if (qpool) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, qidx++);
++        commands.record(cmd, device.push, device.sampler, qpool, &qidx, Device::kMaxProfileQueries, labels, dims);
+         if (signal == Signal::Diffuse) {
+             barrier(cmd);
+             return;
+@@ -192,7 +249,15 @@ struct Context {
+             resultViews.images[5] = {nullptr, frame.output, VK_IMAGE_LAYOUT_GENERAL};
+         }
+         resultViews.bind(cmd, device.push, compose);
+-        vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
++        if (qpool && qidx + 2 <= Device::kMaxProfileQueries) {
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, qidx++);
++            labels->push_back("pengvin_compose");
++            dims->push_back({px, py, 1});
++            vkCmdDispatch(cmd, px, py, 1);
++            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, qidx++);
++        } else {
++            vkCmdDispatch(cmd, px, py, 1);
++        }
+         barrier(cmd);
+     }
+ };
+diff --git a/apps/pengvin/src/setup/rr/dx12.hpp b/apps/pengvin/src/setup/rr/dx12.hpp
+index d06b879..9f28229 100644
+--- a/apps/pengvin/src/setup/rr/dx12.hpp
++++ b/apps/pengvin/src/setup/rr/dx12.hpp
+@@ -190,6 +190,15 @@ struct Device {
+     VkPhysicalDeviceMemoryProperties memory;
+     PFN_vkCmdPushDescriptorSetKHR push;
+     VkSampler sampler{};
++    Mode mode{Mode::NativeFp8};
++    bool profile{false};
++    double timestampNs{0.0};
++    static constexpr u32 kProfileRings = 4;
++    static constexpr u32 kMaxProfileQueries = 256;
++    std::array<VkQueryPool, kProfileRings> queryPools{};
++    std::array<std::vector<std::string>, kProfileRings> queryLabels{};
++    std::array<std::vector<std::array<u32, 3>>, kProfileRings> queryDims{};
++    u64 profileFrame{0};
+     std::deque<Heap> heaps;
+     std::deque<Root> roots;
+     std::deque<Resource> resources;
+@@ -200,7 +209,11 @@ struct Device {
+     std::vector<VkImageMemoryBarrier> transitions;
+ 
+     Device(VkPhysicalDevice gpu, VkDevice vk);
+-    ~Device() { vkDestroySampler(vk, sampler, nullptr); }
++    ~Device() {
++        for (auto q : queryPools)
++            if (q) vkDestroyQueryPool(vk, q, nullptr);
++        vkDestroySampler(vk, sampler, nullptr);
++    }
+     template <class F> u32 create(F body) noexcept {
+         try {
+             body();
+@@ -252,7 +265,7 @@ inline Resource *Device::allocate(ResourceDesc desc, bool upload) {
+         return m;
+     }();
+     auto &r = resources.emplace_back(&ops, this, vk, desc);
+-    r.allocate(memory, upload);
++    r.allocate(memory, upload, mode == Mode::SoftInt8);
+     return &r;
+ }
+ 
+@@ -303,8 +316,9 @@ inline Methods deviceMethods() {
+             State &state = d->states.emplace_back(&object, d->vk);
+             Translation translator;
+             u32 wave{};
+-            auto spv = translator.compile(desc->code, desc->size, wave);
++            auto spv = translator.compile(desc->code, desc->size, wave, d->mode);
+             state.pipeline.bindings = std::move(translator.bindings);
++            state.pipeline.name = extractShaderName(desc->code, desc->size);
+             state.pipeline.init(spv.data, spv.size, wave);
+             *out = &state;
+         });
+diff --git a/apps/pengvin/src/setup/rr/pipeline.hpp b/apps/pengvin/src/setup/rr/pipeline.hpp
+index fe296b6..a9edb77 100644
+--- a/apps/pengvin/src/setup/rr/pipeline.hpp
++++ b/apps/pengvin/src/setup/rr/pipeline.hpp
+@@ -23,6 +23,22 @@ struct Binding {
+     u32 first{};
+ };
+ 
++enum class Mode : u32 { NativeFp8, SoftF32, SoftDot2, SoftInt8 };
++
++inline std::string extractShaderName(const void *data, size_t size) {
++    const char *p = static_cast<const char *>(data);
++    for (size_t i = 0; i + 4 < size; ++i) {
++        if (p[i] == 'm' && p[i + 1] == 'l' && p[i + 2] == 'd' && p[i + 3] == '_') {
++            size_t j = i + 4;
++            while (j < size && ((p[j] >= 'a' && p[j] <= 'z') || (p[j] >= 'A' && p[j] <= 'Z') ||
++                                (p[j] >= '0' && p[j] <= '9') || p[j] == '_'))
++                ++j;
++            if (j - i > 4) return std::string(p + i, j - i);
++        }
++    }
++    return "unknown";
++}
++
+ struct Translation {
+     dxil_spv_parsed_blob blob{};
+     dxil_spv_converter converter{};
+@@ -71,7 +87,7 @@ struct Translation {
+         return true;
+     }
+ 
+-    dxil_spv_compiled_spirv compile(const void *data, size_t size, u32 &wave) {
++    dxil_spv_compiled_spirv compile(const void *data, size_t size, u32 &wave, Mode mode = Mode::NativeFp8) {
+         verify(dxil_spv_parse_dxil_blob(data, size, &blob));
+         verify(dxil_spv_create_converter(blob, &converter));
+         bindings.reserve(32);
+@@ -108,7 +124,12 @@ struct Translation {
+         option(dxil_spv_option_ssbo_alignment{{DXIL_SPV_OPTION_SSBO_ALIGNMENT}, 8});
+         option(dxil_spv_option_subgroup_properties{{DXIL_SPV_OPTION_SUBGROUP_PROPERTIES}, 32, 64});
+         option(dxil_spv_option_compute_shader_derivatives{{DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES}, false, true});
+-        option(dxil_spv_option_float8_support{{DXIL_SPV_OPTION_FLOAT8_SUPPORT}, true, false});
++        option(dxil_spv_option_float8_support{{DXIL_SPV_OPTION_FLOAT8_SUPPORT},
++                                              mode == Mode::NativeFp8,
++                                              mode == Mode::SoftInt8});
++        if (mode == Mode::SoftDot2) {
++            option(dxil_spv_option_mixed_float_dot_product{{DXIL_SPV_OPTION_MIXED_FLOAT_DOT_PRODUCT}, true, {}});
++        }
+         option(dxil_spv_option_vulkan_memory_model{{DXIL_SPV_OPTION_VULKAN_MEMORY_MODEL}, true});
+         verify(dxil_spv_converter_run(converter));
+         dxil_spv_compiled_spirv result{};
+@@ -124,6 +145,7 @@ struct Pipeline {
+     VkPipelineLayout layout{};
+     VkPipeline pipeline{};
+     std::vector<Binding> bindings;
++    std::string name;
+ 
+     explicit Pipeline(VkDevice device) : device(device) {}
+     Pipeline(const Pipeline &) = delete;
+diff --git a/apps/pengvin/src/setup/rr/rdna4.patch b/apps/pengvin/src/setup/rr/rdna4.patch
+index fbb8440..88999b0 100644
+--- a/apps/pengvin/src/setup/rr/rdna4.patch
++++ b/apps/pengvin/src/setup/rr/rdna4.patch
+@@ -1,9 +1,285 @@
++diff --git a/opcodes/dxil/dxil_ags.cpp b/opcodes/dxil/dxil_ags.cpp
++index 6426251..f270b3a 100644
+ --- a/opcodes/dxil/dxil_ags.cpp
+ +++ b/opcodes/dxil/dxil_ags.cpp
+-@@ -1629,1 +1629,12 @@
+--	auto out_use = convert_matrix_use(output_use);
+-+	auto out_use = convert_matrix_use(output_use);
++@@ -188,6 +188,28 @@ static spv::Id build_coopmat_type(Converter::Impl &impl, uint32_t immediate, boo
++ 	spv::Id scalar_type;
++ 	auto spv_use = convert_matrix_use(type);
++ 
+++	if (!impl.options.wmma_fp8)
+++	{
+++		switch (fmt)
+++		{
+++		case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32:
+++			if (spv_use != spv::CooperativeMatrixUseMatrixAccumulatorKHR)
+++				return 0;
+++			return builder.makeArrayType(builder.makeFloatType(32), builder.makeUintConstant(8), 0);
+++
+++		case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8:
+++			return builder.makeVectorType(
+++				builder.makeUintType(32),
+++				impl.options.nv_cooperative_matrix2_conversions ? 3u : 2u);
+++
+++		case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F16:
+++			return builder.makeArrayType(builder.makeFloatType(16), builder.makeUintConstant(8), 0);
+++
+++		default:
+++			return 0;
+++		}
+++	}
+++
++ 	switch (fmt)
++ 	{
++ 	case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32:
++@@ -693,6 +715,14 @@ static bool emit_wmma_length(Converter::Impl &impl)
++ 	uint32_t type_imm = impl.ags.instructions[0].immediate;
++ 	uint32_t fmt = get_type_data_format(type_imm);
++ 
+++	if (!impl.options.wmma_fp8)
+++	{
+++		spv::Id id = builder.makeUintConstant(
+++			fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8 ? 2u : 8u);
+++		impl.rewrite_value(impl.ags.backdoor_instructions[0], id);
+++		return true;
+++	}
+++
++ 	spv::Id type_id = build_coopmat_type(impl, type_imm, false);
++ 	if (type_id == 0)
++ 		return false;
++@@ -844,7 +874,7 @@ static bool emit_wmma_element_insert(Converter::Impl &impl)
++ 
++ 		case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32:
++ 		{
++-			auto *bitcast = impl.allocate(spv::OpBitcast, builder.makeFloatType(16));
+++			auto *bitcast = impl.allocate(spv::OpBitcast, builder.makeFloatType(32));
++ 			bitcast->add_id(data_id);
++ 			impl.add(bitcast);
++ 
++@@ -1190,6 +1220,115 @@ static bool emit_wmma_fill(Converter::Impl &impl)
++ 	spv::Id type = build_coopmat_type(impl, type_imm, false);
++ 	spv::Id id;
++ 
+++	if (!impl.options.wmma_fp8)
+++	{
+++		if (const auto *const_v = llvm::dyn_cast<llvm::ConstantInt>(v))
+++		{
+++			uint32_t raw = const_v->getUniqueInteger().getZExtValue();
+++			switch (fmt)
+++			{
+++			case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8:
+++			{
+++				if (impl.options.nv_cooperative_matrix2_conversions)
+++				{
+++					uint32_t b = raw & 0xffu;
+++					if ((b & 0x7fu) == 0)
+++					{
+++						spv::Id z = builder.makeUintConstant(0);
+++						id = builder.makeCompositeConstant(type, { z, z, z });
+++					}
+++					else
+++					{
+++						float s = (b & 0x80u) ? -1.0f : 1.0f;
+++						int e = (b >> 3) & 0xf;
+++						int m = b & 0x7;
+++						float val = (e == 0) ? (s * (m / 8.0f) * (1.0f / 64.0f))
+++						                     : (s * (1.0f + m / 8.0f) * (e >= 7 ? float(1 << (e - 7)) : (1.0f / float(1 << (7 - e)))));
+++						uint8_t q = val >= 0.0f ? uint8_t(127) : uint8_t(-127);
+++						uint32_t packed = uint32_t(q) | (uint32_t(q) << 8) | (uint32_t(q) << 16) | (uint32_t(q) << 24);
+++						union { float f; uint32_t u; } sc;
+++						sc.f = (val >= 0.0f ? val : -val) / 127.0f;
+++						spv::Id cp = builder.makeUintConstant(packed);
+++						spv::Id cs = builder.makeUintConstant(sc.u);
+++						id = builder.makeCompositeConstant(type, { cp, cp, cs });
+++					}
+++				}
+++				else
+++				{
+++					uint32_t b = raw & 0xffu;
+++					uint32_t packed = b | (b << 8) | (b << 16) | (b << 24);
+++					spv::Id c = builder.makeUintConstant(packed);
+++					id = builder.makeCompositeConstant(type, { c, c });
+++				}
+++				break;
+++			}
+++			case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32:
+++			{
+++				union { float f32; uint32_t u32; } u;
+++				u.u32 = raw;
+++				spv::Id c = builder.makeFloatConstant(u.f32);
+++				id = builder.makeCompositeConstant(type, { c, c, c, c, c, c, c, c });
+++				break;
+++			}
+++			case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F16:
+++			{
+++				spv::Id c = builder.makeFloat16Constant(raw);
+++				id = builder.makeCompositeConstant(type, { c, c, c, c, c, c, c, c });
+++				break;
+++			}
+++			default:
+++				LOGE("Unsupported soft WMMA Fill format.\n");
+++				return false;
+++			}
+++		}
+++		else
+++		{
+++			spv::Id val = impl.get_id_for_value(v);
+++			switch (fmt)
+++			{
+++			case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8:
+++			{
+++				auto *mask = impl.allocate(spv::OpBitwiseAnd, builder.makeUintType(32));
+++				mask->add_id(val);
+++				mask->add_id(builder.makeUintConstant(0xffu));
+++				impl.add(mask);
+++				auto *mul = impl.allocate(spv::OpIMul, builder.makeUintType(32));
+++				mul->add_id(mask->id);
+++				mul->add_id(builder.makeUintConstant(0x01010101u));
+++				impl.add(mul);
+++				auto *splat = impl.allocate(spv::OpCompositeConstruct, type);
+++				splat->add_id(mul->id);
+++				splat->add_id(mul->id);
+++				impl.add(splat);
+++				id = splat->id;
+++				break;
+++			}
+++			case AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32:
+++			{
+++				auto *bc = impl.allocate(spv::OpBitcast, builder.makeFloatType(32));
+++				bc->add_id(val);
+++				impl.add(bc);
+++				auto *splat = impl.allocate(spv::OpCompositeConstruct, type);
+++				for (int i = 0; i < 8; i++)
+++					splat->add_id(bc->id);
+++				impl.add(splat);
+++				id = splat->id;
+++				break;
+++			}
+++			default:
+++				LOGE("Unsupported dynamic soft WMMA Fill format.\n");
+++				return false;
+++			}
+++		}
+++
+++		if (!emit_wmma_return_values(impl, type, id, 1))
+++		{
+++			LOGE("Failed to emit soft WMMA Fill return values.\n");
+++			return false;
+++		}
+++		return true;
+++	}
+++
++ 	if (const auto *const_v = llvm::dyn_cast<llvm::ConstantInt>(v))
++ 	{
++ 		switch (fmt)
++@@ -1555,6 +1694,9 @@ static spv::Id get_matmul_result_type(Converter::Impl &impl, uint32_t opcode)
++ 		return 0;
++ 	}
++ 
+++	if (!impl.options.wmma_fp8)
+++		return builder.makeArrayType(scalar_type, builder.makeUintConstant(8), 0);
+++
++ 	return builder.makeCooperativeMatrixType(scalar_type, rows_cols, rows_cols, use);
++ }
++ 
++@@ -1577,18 +1719,43 @@ static bool emit_wmma_muladd(Converter::Impl &impl)
++ 	if (!type)
++ 		return false;
++ 
++-	auto *muladd = impl.allocate(spv::OpCooperativeMatrixMulAddKHR, type);
++-
++ 	spv::Id a = impl.get_id_for_value(impl.ags.backdoor_instructions[0]->getOperand(5));
++ 	spv::Id b = impl.get_id_for_value(impl.ags.backdoor_instructions[4]->getOperand(5));
++ 	spv::Id c = impl.get_id_for_value(impl.ags.backdoor_instructions[8]->getOperand(5));
++ 
++-	muladd->add_id(a);
++-	muladd->add_id(b);
++-	muladd->add_id(c);
++-	impl.add(muladd);
+++	spv::Id res_id = 0;
+++	if (!impl.options.wmma_fp8)
+++	{
+++		if (opcode != AmdExtD3DShaderIntrinsicsWaveMatrixOpcode_WMMA_F32_16X16X16_FP8_FP8)
+++		{
+++			LOGE("Unsupported soft WMMA opcode: %u.\n", opcode);
+++			return false;
+++		}
+++		auto call_kind = impl.options.nv_cooperative_matrix2_conversions
+++			? HelperCall::SoftWmmaMulAddInt8
+++			: (impl.options.mixed_dot_product_fp16_fp16_fp32
+++				? HelperCall::SoftWmmaMulAddDot2
+++				: HelperCall::SoftWmmaMulAddF32);
+++		spv::Id fn_id = impl.spirv_module.get_helper_call_id(call_kind, nullptr, 0);
+++		auto *call = impl.allocate(spv::OpFunctionCall, type);
+++		call->add_id(fn_id);
+++		call->add_id(a);
+++		call->add_id(b);
+++		call->add_id(c);
+++		impl.add(call);
+++		res_id = call->id;
+++	}
+++	else
+++	{
+++		auto *muladd = impl.allocate(spv::OpCooperativeMatrixMulAddKHR, type);
+++		muladd->add_id(a);
+++		muladd->add_id(b);
+++		muladd->add_id(c);
+++		impl.add(muladd);
+++		res_id = muladd->id;
+++	}
++ 
++-	if (!emit_wmma_return_values(impl, type, muladd->id, 2))
+++	if (!emit_wmma_return_values(impl, type, res_id, 2))
++ 	{
++ 		LOGE("Failed to emit WMMA return values.\n");
++ 		return false;
++@@ -1604,6 +1771,43 @@ static spv::Id emit_wmma_complex_convert(Converter::Impl &impl, spv::Id coopmat,
++ 	uint32_t input_fmt = get_type_data_format(type_imm);
++ 	uint32_t output_fmt = get_type_data_format(output_immediate);
++ 
+++	if (!impl.options.wmma_fp8)
+++	{
+++		uint32_t in_m = get_matrix_type(type_imm);
+++		uint32_t out_m = get_matrix_type(output_immediate);
+++		constexpr auto acc = AmdExtD3DShaderIntrinsicsWaveMatrixType_Accumulator;
+++		constexpr auto mat_b = AmdExtD3DShaderIntrinsicsWaveMatrixType_B;
+++		constexpr auto fp8 = AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8;
+++		constexpr auto fp32 = AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32;
+++
+++		if (in_m == acc && out_m == mat_b && input_fmt == fp32 && output_fmt == fp8)
+++		{
+++			auto kind = impl.options.nv_cooperative_matrix2_conversions
+++				? HelperCall::SoftWmmaAccToInt8B
+++				: HelperCall::SoftWmmaAccToB;
+++			spv::Id fn_id = impl.spirv_module.get_helper_call_id(kind, nullptr, 0);
+++			auto *call = impl.allocate(spv::OpFunctionCall, build_coopmat_type(impl, output_immediate, false));
+++			call->add_id(fn_id);
+++			call->add_id(coopmat);
+++			impl.add(call);
+++			return call->id;
+++		}
+++		if (in_m == mat_b && out_m == acc && input_fmt == fp8 && output_fmt == fp32)
+++		{
+++			auto kind = impl.options.nv_cooperative_matrix2_conversions
+++				? HelperCall::SoftWmmaInt8BToAcc
+++				: HelperCall::SoftWmmaBToAcc;
+++			spv::Id fn_id = impl.spirv_module.get_helper_call_id(kind, nullptr, 0);
+++			auto *call = impl.allocate(spv::OpFunctionCall, build_coopmat_type(impl, output_immediate, false));
+++			call->add_id(fn_id);
+++			call->add_id(coopmat);
+++			impl.add(call);
+++			return call->id;
+++		}
+++		LOGE("Unsupported soft WMMA convert: in(%u,%u) -> out(%u,%u).\n", in_m, input_fmt, out_m, output_fmt);
+++		return 0;
+++	}
+ +
++ 	if (impl.options.wmma_fp8 &&
++ 	    output_fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8 &&
++ 	    (input_fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F16 ||
++@@ -1628,6 +1832,17 @@ static spv::Id emit_wmma_complex_convert(Converter::Impl &impl, spv::Id coopmat,
++ 	auto in_use = convert_matrix_use(input_use);
++ 	auto out_use = convert_matrix_use(output_use);
++ 
+ +	if (impl.options.wmma_fp8)
+ +	{
+ +		constexpr auto acc = AmdExtD3DShaderIntrinsicsWaveMatrixType_Accumulator;
+@@ -14,11 +290,443 @@
+ +		    (input_use == b && output_use == acc && input_fmt == fp8 && output_fmt == fp32))
+ +			return emit_coopmat_transfer(impl, coopmat, type_imm, output_immediate);
+ +	}
+++
++ 	spv::Id output_type = build_coopmat_type(impl, output_immediate, false);
++ 
++ 	constexpr uint32_t FormatMask =
++@@ -1852,6 +2067,140 @@ static bool emit_wmma_store(Converter::Impl &impl)
++ 	bool column_major = ((type_immediate >> AmdExtD3DShaderIntrinsicsWaveMatrixModifier_LayoutFlagShift) &
++ 	                     AmdExtD3DShaderIntrinsicsWaveMatrixModifier_LayoutFlagMask) != 0;
++ 
+++	if (!impl.options.wmma_fp8)
+++	{
+++		if (impl.ags.active_uav_op == DXIL::Op::AtomicBinOp)
+++		{
+++			LOGE("Soft WMMA LDS store not supported.\n");
+++			return false;
+++		}
+++		const auto &meta = impl.handle_to_resource_meta[impl.ags.active_uav_ptr];
+++		if (meta.storage != spv::StorageClassStorageBuffer)
+++		{
+++			LOGE("Soft WMMA store requires SSBO.\n");
+++			return false;
+++		}
+++		spv::Id buffer_id = get_buffer_alias_handle(
+++			impl, meta, impl.ags.active_uav_ptr, RawType::Integer, RawWidth::B32, 1);
+++		if (!buffer_id)
+++			return false;
+++
+++		uint32_t fmt = get_type_data_format(type_immediate);
+++		uint32_t mat_type = get_matrix_type(type_immediate);
+++		if (!column_major || (fmt != AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8 &&
+++		                      fmt != AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32))
+++		{
+++			LOGE("Unsupported soft WMMA store layout/format (%u, %u, %d).\n", mat_type, fmt, int(column_major));
+++			return false;
+++		}
+++
+++		spv::Id uint_type = builder.makeUintType(32);
+++		spv::Id ptr_u32 = builder.makePointer(spv::StorageClassStorageBuffer, uint_type);
+++		builder.addCapability(spv::CapabilityGroupNonUniform);
+++
+++		spv::Id lane_var = impl.spirv_module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId);
+++		auto *lane = impl.allocate(spv::OpLoad, uint_type);
+++		lane->add_id(lane_var);
+++		impl.add(lane);
+++
+++		auto *lane16 = impl.allocate(spv::OpBitwiseAnd, uint_type);
+++		lane16->add_id(lane->id);
+++		lane16->add_id(builder.makeUintConstant(15));
+++		impl.add(lane16);
+++
+++		auto *half = impl.allocate(spv::OpShiftRightLogical, uint_type);
+++		half->add_id(lane->id);
+++		half->add_id(builder.makeUintConstant(4));
+++		impl.add(half);
+++
+++		spv::Id offset_id = impl.get_id_for_value(impl.ags.backdoor_instructions[0]->getOperand(5));
+++		spv::Id stride_id = impl.get_id_for_value(impl.ags.backdoor_instructions[0]->getOperand(6));
+++
+++		auto *col_off = impl.allocate(spv::OpIMul, uint_type);
+++		col_off->add_id(lane16->id);
+++		col_off->add_id(stride_id);
+++		impl.add(col_off);
+++
+++		auto *half_off = impl.allocate(spv::OpShiftLeftLogical, uint_type);
+++		half_off->add_id(half->id);
+++		half_off->add_id(builder.makeUintConstant(
+++			fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8 ? 3u : 5u));
+++		impl.add(half_off);
+++
+++		auto *b0 = impl.allocate(spv::OpIAdd, uint_type);
+++		b0->add_id(offset_id);
+++		b0->add_id(col_off->id);
+++		impl.add(b0);
+++
+++		auto *byte_off = impl.allocate(spv::OpIAdd, uint_type);
+++		byte_off->add_id(b0->id);
+++		byte_off->add_id(half_off->id);
+++		impl.add(byte_off);
+++
+++		auto *word_off = impl.allocate(spv::OpShiftRightLogical, uint_type);
+++		word_off->add_id(byte_off->id);
+++		word_off->add_id(builder.makeUintConstant(2));
+++		impl.add(word_off);
+++
+++		spv::Id store_id = impl.get_id_for_value(impl.ags.backdoor_instructions[1]->getOperand(5));
+++		if (fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8 && impl.options.nv_cooperative_matrix2_conversions)
+++		{
+++			spv::Id fn_id = impl.spirv_module.get_helper_call_id(HelperCall::SoftWmmaInt8BToFp8, nullptr, 0);
+++			auto *call = impl.allocate(spv::OpFunctionCall, builder.makeVectorType(uint_type, 2));
+++			call->add_id(fn_id);
+++			call->add_id(store_id);
+++			impl.add(call);
+++			store_id = call->id;
+++		}
+++		bool non_private = impl.execution_mode_meta.memory_model == spv::MemoryModelVulkan;
+++		unsigned count = fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8 ? 2u : 8u;
+++
+++		for (unsigned i = 0; i < count; i++)
+++		{
+++			spv::Id idx_id = word_off->id;
+++			if (i > 0)
+++			{
+++				auto *idx = impl.allocate(spv::OpIAdd, uint_type);
+++				idx->add_id(word_off->id);
+++				idx->add_id(builder.makeUintConstant(i));
+++				impl.add(idx);
+++				idx_id = idx->id;
+++			}
+++			spv::Id val_id;
+++			if (fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8)
+++			{
+++				auto *ext = impl.allocate(spv::OpCompositeExtract, uint_type);
+++				ext->add_id(store_id);
+++				ext->add_literal(i);
+++				impl.add(ext);
+++				val_id = ext->id;
+++			}
+++			else
+++			{
+++				auto *ext = impl.allocate(spv::OpCompositeExtract, builder.makeFloatType(32));
+++				ext->add_id(store_id);
+++				ext->add_literal(i);
+++				impl.add(ext);
+++				auto *bc = impl.allocate(spv::OpBitcast, uint_type);
+++				bc->add_id(ext->id);
+++				impl.add(bc);
+++				val_id = bc->id;
+++			}
+++			auto *chain = impl.allocate(spv::OpAccessChain, ptr_u32);
+++			chain->add_id(buffer_id);
+++			chain->add_id(builder.makeUintConstant(0));
+++			chain->add_id(idx_id);
+++			impl.add(chain);
+++
+++			auto *st = impl.allocate(spv::OpStore);
+++			st->add_id(chain->id);
+++			st->add_id(val_id);
+++			add_vkmm_access_qualifiers(impl, st, { non_private });
+++			impl.add(st);
+++		}
+++		return true;
+++	}
+++
++ 	auto chain = build_wmma_access_chain(impl, impl.ags.backdoor_instructions[0]->getOperand(5),
++ 	                                     impl.ags.backdoor_instructions[0]->getOperand(6));
++ 
++@@ -1914,6 +2263,230 @@ static bool emit_wmma_load(Converter::Impl &impl)
++ 		return false;
++ 
++ 	uint32_t type_immediate = impl.ags.instructions[1].immediate;
+++
+++	if (!impl.options.wmma_fp8)
+++	{
+++		if (impl.ags.active_uav_op == DXIL::Op::AtomicBinOp)
+++		{
+++			LOGE("Soft WMMA LDS load not supported.\n");
+++			return false;
+++		}
+++		const auto &meta = impl.handle_to_resource_meta[impl.ags.active_uav_ptr];
+++		if (meta.storage != spv::StorageClassStorageBuffer)
+++		{
+++			LOGE("Soft WMMA load requires SSBO.\n");
+++			return false;
+++		}
+++		spv::Id buffer_id = get_buffer_alias_handle(
+++			impl, meta, impl.ags.active_uav_ptr, RawType::Integer, RawWidth::B32, 1);
+++		if (!buffer_id)
+++			return false;
+++
+++		bool column_major = ((type_immediate >> AmdExtD3DShaderIntrinsicsWaveMatrixModifier_LayoutFlagShift) &
+++		                     AmdExtD3DShaderIntrinsicsWaveMatrixModifier_LayoutFlagMask) != 0;
+++		uint32_t fmt = get_type_data_format(type_immediate);
+++		uint32_t mat_type = get_matrix_type(type_immediate);
+++		spv::Id type_id = build_coopmat_type(impl, type_immediate, false);
+++		if (!type_id)
+++			return false;
+++
+++		bool contiguous_fp8 =
+++			fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_FP8 &&
+++			((mat_type == AmdExtD3DShaderIntrinsicsWaveMatrixType_A && !column_major) ||
+++			 (mat_type == AmdExtD3DShaderIntrinsicsWaveMatrixType_B && column_major));
+++		bool contiguous_f32 =
+++			fmt == AmdExtD3DShaderIntrinsicsWaveMatrixDataFormat_F32 && column_major;
+++
+++		if (!contiguous_fp8 && !contiguous_f32)
+++		{
+++			LOGE("Unsupported soft WMMA load layout/format (%u, %u, %d).\n", mat_type, fmt, int(column_major));
+++			return false;
+++		}
+++
+++		spv::Id uint_type = builder.makeUintType(32);
+++		spv::Id ptr_u32 = builder.makePointer(spv::StorageClassStorageBuffer, uint_type);
+++		builder.addCapability(spv::CapabilityGroupNonUniform);
+++
+++		spv::Id lane_var = impl.spirv_module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId);
+++		auto *lane = impl.allocate(spv::OpLoad, uint_type);
+++		lane->add_id(lane_var);
+++		impl.add(lane);
+++
+++		auto *lane16 = impl.allocate(spv::OpBitwiseAnd, uint_type);
+++		lane16->add_id(lane->id);
+++		lane16->add_id(builder.makeUintConstant(15));
+++		impl.add(lane16);
+++
+++		auto *half = impl.allocate(spv::OpShiftRightLogical, uint_type);
+++		half->add_id(lane->id);
+++		half->add_id(builder.makeUintConstant(4));
+++		impl.add(half);
+++
+++		spv::Id offset_id = impl.get_id_for_value(impl.ags.backdoor_instructions[0]->getOperand(5));
+++		spv::Id stride_id = impl.get_id_for_value(impl.ags.backdoor_instructions[0]->getOperand(6));
+++
+++		auto *major_off = impl.allocate(spv::OpIMul, uint_type);
+++		major_off->add_id(lane16->id);
+++		major_off->add_id(stride_id);
+++		impl.add(major_off);
+++
+++		auto *half_off = impl.allocate(spv::OpShiftLeftLogical, uint_type);
+++		half_off->add_id(half->id);
+++		half_off->add_id(builder.makeUintConstant(contiguous_fp8 ? 3u : 5u));
+++		impl.add(half_off);
+++
+++		auto *b0 = impl.allocate(spv::OpIAdd, uint_type);
+++		b0->add_id(offset_id);
+++		b0->add_id(major_off->id);
+++		impl.add(b0);
+++
+++		bool soft_int8 = impl.options.nv_cooperative_matrix2_conversions;
+++		bool non_private = impl.execution_mode_meta.memory_model == spv::MemoryModelVulkan;
+++
+++		if (contiguous_fp8 && soft_int8 && mat_type == AmdExtD3DShaderIntrinsicsWaveMatrixType_A)
+++		{
+++			// Pre-quantized INT8 weights live at +1 MiB, per-row-16 f32 scales at +2 MiB.
+++			auto *w_base = impl.allocate(spv::OpIAdd, uint_type);
+++			w_base->add_id(b0->id);
+++			w_base->add_id(builder.makeUintConstant(1048576u));
+++			impl.add(w_base);
+++
+++			auto *w_byte = impl.allocate(spv::OpIAdd, uint_type);
+++			w_byte->add_id(w_base->id);
+++			w_byte->add_id(half_off->id);
+++			impl.add(w_byte);
+++
+++			auto *w_word = impl.allocate(spv::OpShiftRightLogical, uint_type);
+++			w_word->add_id(w_byte->id);
+++			w_word->add_id(builder.makeUintConstant(2));
+++			impl.add(w_word);
+++
+++			auto *w_word1 = impl.allocate(spv::OpIAdd, uint_type);
+++			w_word1->add_id(w_word->id);
+++			w_word1->add_id(builder.makeUintConstant(1));
+++			impl.add(w_word1);
+++
+++			auto *sc_idx0 = impl.allocate(spv::OpShiftRightLogical, uint_type);
+++			sc_idx0->add_id(b0->id);
+++			sc_idx0->add_id(builder.makeUintConstant(4));
+++			impl.add(sc_idx0);
+++
+++			auto *sc_word = impl.allocate(spv::OpIAdd, uint_type);
+++			sc_word->add_id(sc_idx0->id);
+++			sc_word->add_id(builder.makeUintConstant(2097152u >> 2));
+++			impl.add(sc_word);
+++
+++			spv::Id idxs[3] = { w_word->id, w_word1->id, sc_word->id };
+++			spv::Id loaded[3];
+++			for (unsigned i = 0; i < 3; i++)
+++			{
+++				auto *chain = impl.allocate(spv::OpAccessChain, ptr_u32);
+++				chain->add_id(buffer_id);
+++				chain->add_id(builder.makeUintConstant(0));
+++				chain->add_id(idxs[i]);
+++				impl.add(chain);
+++
+++				auto *ld = impl.allocate(spv::OpLoad, uint_type);
+++				ld->add_id(chain->id);
+++				add_vkmm_access_qualifiers(impl, ld, { non_private });
+++				impl.add(ld);
+++				loaded[i] = ld->id;
+++			}
+++
+++			auto *res = impl.allocate(spv::OpCompositeConstruct, type_id);
+++			res->add_id(loaded[0]);
+++			res->add_id(loaded[1]);
+++			res->add_id(loaded[2]);
+++			impl.add(res);
+++
+++			if (!emit_wmma_return_values(impl, type_id, res->id, 2))
+++			{
+++				LOGE("Failed to emit soft INT8 A load return values.\n");
+++				return false;
+++			}
+++			return true;
+++		}
+++
+++		auto *byte_off = impl.allocate(spv::OpIAdd, uint_type);
+++		byte_off->add_id(b0->id);
+++		byte_off->add_id(half_off->id);
+++		impl.add(byte_off);
+++
+++		auto *word_off = impl.allocate(spv::OpShiftRightLogical, uint_type);
+++		word_off->add_id(byte_off->id);
+++		word_off->add_id(builder.makeUintConstant(2));
+++		impl.add(word_off);
+++
+++		unsigned count = contiguous_fp8 ? 2u : 8u;
+++		spv::Id elems[8];
+++
+++		for (unsigned i = 0; i < count; i++)
+++		{
+++			spv::Id idx_id = word_off->id;
+++			if (i > 0)
+++			{
+++				auto *idx = impl.allocate(spv::OpIAdd, uint_type);
+++				idx->add_id(word_off->id);
+++				idx->add_id(builder.makeUintConstant(i));
+++				impl.add(idx);
+++				idx_id = idx->id;
+++			}
+++			auto *chain = impl.allocate(spv::OpAccessChain, ptr_u32);
+++			chain->add_id(buffer_id);
+++			chain->add_id(builder.makeUintConstant(0));
+++			chain->add_id(idx_id);
+++			impl.add(chain);
+++
+++			auto *ld = impl.allocate(spv::OpLoad, uint_type);
+++			ld->add_id(chain->id);
+++			add_vkmm_access_qualifiers(impl, ld, { non_private });
+++			impl.add(ld);
+++
+++			if (contiguous_fp8)
+++			{
+++				elems[i] = ld->id;
+++			}
+++			else
+++			{
+++				auto *bc = impl.allocate(spv::OpBitcast, builder.makeFloatType(32));
+++				bc->add_id(ld->id);
+++				impl.add(bc);
+++				elems[i] = bc->id;
+++			}
+++		}
+++
+++		spv::Id res_id = 0;
+++		if (contiguous_fp8 && soft_int8)
+++		{
+++			auto *v2 = impl.allocate(spv::OpCompositeConstruct, builder.makeVectorType(uint_type, 2));
+++			v2->add_id(elems[0]);
+++			v2->add_id(elems[1]);
+++			impl.add(v2);
+++
+++			spv::Id fn_id = impl.spirv_module.get_helper_call_id(HelperCall::SoftWmmaFp8ToInt8B, nullptr, 0);
+++			auto *call = impl.allocate(spv::OpFunctionCall, type_id);
+++			call->add_id(fn_id);
+++			call->add_id(v2->id);
+++			impl.add(call);
+++			res_id = call->id;
+++		}
+++		else
+++		{
+++			auto *res = impl.allocate(spv::OpCompositeConstruct, type_id);
+++			for (unsigned i = 0; i < count; i++)
+++				res->add_id(elems[i]);
+++			impl.add(res);
+++			res_id = res->id;
+++		}
+++
+++		if (!emit_wmma_return_values(impl, type_id, res_id, 2))
+++		{
+++			LOGE("Failed to emit soft WMMA load return values.\n");
+++			return false;
+++		}
+++		return true;
+++	}
+++
++ 	spv::Id type_id = build_coopmat_type(impl, type_immediate, true);
++ 
++ 	if (!type_id)
++@@ -2697,8 +3270,11 @@ bool analyze_ags_buffer_load(Converter::Impl &impl, const llvm::CallInst *instru
++ 				return true;
++ 			}
++ 
++-			// Be byte oriented.
++-			tracking->add_accessed_vecsize(RawType::Integer, RawWidth::B8, 1);
+++			// Be byte oriented for native coopmat, or u32-aligned for soft WMMA.
+++			if (impl.options.wmma_fp8)
+++				tracking->add_accessed_vecsize(RawType::Integer, RawWidth::B8, 1);
+++			else
+++				tracking->add_accessed_vecsize(RawType::Integer, RawWidth::B32, 1);
++ 
++ 			return true;
++ 		}
++diff --git a/spirv_module.cpp b/spirv_module.cpp
++index 537bf72..8667460 100644
+ --- a/spirv_module.cpp
+ +++ b/spirv_module.cpp
+-@@ -2839,1 +2839,9 @@
+--		load->addIdOperand(input_chain->getResultId());
+-+		load->addIdOperand(input_chain->getResultId());
++@@ -82,6 +82,14 @@ struct SPIRVModule::Impl : BlockEmissionInterface
++ 	spv::Id build_coop_mat_saturate_fp8(SPIRVModule &module, spv::Id type_id);
++ 	spv::Id build_coop_mat_transfer(SPIRVModule &module, const spv::Id *ids, uint32_t id_count);
++ 	spv::Id build_coop_mat_saturation_fixup(SPIRVModule &module, spv::Id type_id);
+++	spv::Id build_soft_wmma_muladd(SPIRVModule &module, bool use_dot2);
+++	spv::Id build_soft_wmma_muladd_int8(SPIRVModule &module);
+++	spv::Id build_soft_wmma_acc_to_b(SPIRVModule &module);
+++	spv::Id build_soft_wmma_b_to_acc(SPIRVModule &module);
+++	spv::Id build_soft_wmma_fp8_to_int8_b(SPIRVModule &module);
+++	spv::Id build_soft_wmma_acc_to_int8_b(SPIRVModule &module);
+++	spv::Id build_soft_wmma_int8_b_to_acc(SPIRVModule &module);
+++	spv::Id build_soft_wmma_int8_b_to_fp8(SPIRVModule &module);
++ 	spv::Id build_is_quad_uniform_control_flow(SPIRVModule &module);
++ 	spv::Id build_validate_bda_load_store(SPIRVModule &module);
++ 	spv::Id build_allocate_invocation_id(SPIRVModule &module);
++@@ -150,6 +158,15 @@ struct SPIRVModule::Impl : BlockEmissionInterface
++ 	spv::Id pack_half_precise_call_id = 0;
++ 	spv::Id unpack_half_precise_call_id = 0;
++ 	spv::Id fpext_half_precise_call_id = 0;
+++	spv::Id soft_wmma_muladd_f32_call_id = 0;
+++	spv::Id soft_wmma_muladd_dot2_call_id = 0;
+++	spv::Id soft_wmma_muladd_int8_call_id = 0;
+++	spv::Id soft_wmma_acc_to_b_call_id = 0;
+++	spv::Id soft_wmma_b_to_acc_call_id = 0;
+++	spv::Id soft_wmma_fp8_to_int8_b_call_id = 0;
+++	spv::Id soft_wmma_acc_to_int8_b_call_id = 0;
+++	spv::Id soft_wmma_int8_b_to_acc_call_id = 0;
+++	spv::Id soft_wmma_int8_b_to_fp8_call_id = 0;
++ 
++ 	struct MultiPrefixOp
++ 	{
++@@ -2837,6 +2854,22 @@ spv::Id SPIRVModule::Impl::build_coop_mat_transfer(SPIRVModule &module, const sp
++ 
++ 		auto *load = builder.addInstruction(builder.getContainedTypeId(input_type), spv::OpLoad);
++ 		load->addIdOperand(input_chain->getResultId());
+++		if (builder.getContainedTypeId(input_type) != builder.getContainedTypeId(output_type))
+++		{
+++			auto *convert = builder.addInstruction(builder.getContainedTypeId(output_type), spv::OpFConvert);
+++			convert->addIdOperand(load->getResultId());
+++			if (builder.getContainedTypeId(output_type) != builder.makeFloatType(32))
+++				builder.addDecoration(convert->getResultId(), spv::DecorationSaturatedToLargestFloat8NormalConversionEXT);
+++			load = convert;
+++		}
+ +		if (builder.getContainedTypeId(input_type) != builder.getContainedTypeId(output_type))
+ +		{
+ +			auto *convert = builder.addInstruction(builder.getContainedTypeId(output_type), spv::OpFConvert);
+@@ -27,3 +735,1116 @@
+ +				builder.addDecoration(convert->getResultId(), spv::DecorationSaturatedToLargestFloat8NormalConversionEXT);
+ +			load = convert;
+ +		}
++ 
++ 		auto *output_chain = builder.addInstruction(
++ 		    builder.makePointer(spv::StorageClassFunction, builder.getContainedTypeId(output_type)), spv::OpInBoundsAccessChain);
++@@ -3275,6 +3308,994 @@ spv::Id SPIRVModule::Impl::build_fp8_to_fp16(SPIRVModule &module, const spv::Id
++ 	return func->getId();
++ }
++ 
+++static spv::Id emit_builder_unpack_fp8x4_to_f16vec4(spv::Builder &builder, spv::Id packed_u32)
+++{
+++	spv::Id u8_type = builder.makeUintType(8);
+++	spv::Id u8vec4_type = builder.makeVectorType(u8_type, 4);
+++	spv::Id i16_type = builder.makeIntType(16);
+++	spv::Id i16vec4_type = builder.makeVectorType(i16_type, 4);
+++	spv::Id f16_type = builder.makeFloatType(16);
+++	spv::Id f16vec4_type = builder.makeVectorType(f16_type, 4);
+++
+++	spv::Id c7 = builder.makeInt16Constant(7);
+++	spv::Id c7v4 = builder.makeCompositeConstant(i16vec4_type, { c7, c7, c7, c7 });
+++	spv::Id cmask = builder.makeInt16Constant(int16_t(0xffff ^ 0x4000));
+++	spv::Id cmaskv4 = builder.makeCompositeConstant(i16vec4_type, { cmask, cmask, cmask, cmask });
+++
+++	auto *cast = builder.addInstruction(u8vec4_type, spv::OpBitcast);
+++	cast->addIdOperand(packed_u32);
+++
+++	auto *sext = builder.addInstruction(i16vec4_type, spv::OpSConvert);
+++	sext->addIdOperand(cast->getResultId());
+++
+++	auto *shift = builder.addInstruction(i16vec4_type, spv::OpShiftLeftLogical);
+++	shift->addIdOperand(sext->getResultId());
+++	shift->addIdOperand(c7v4);
+++
+++	auto *mask = builder.addInstruction(i16vec4_type, spv::OpBitwiseAnd);
+++	mask->addIdOperand(shift->getResultId());
+++	mask->addIdOperand(cmaskv4);
+++
+++	auto *bitcast = builder.addInstruction(f16vec4_type, spv::OpBitcast);
+++	bitcast->addIdOperand(mask->getResultId());
+++
+++	auto *mul = builder.addInstruction(f16vec4_type, spv::OpVectorTimesScalar);
+++	mul->addIdOperand(bitcast->getResultId());
+++	mul->addIdOperand(builder.makeFloat16Constant(0x5c00 /* 256.0 */));
+++
+++	return mul->getResultId();
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_muladd(SPIRVModule &module, bool use_dot2)
+++{
+++	spv::Id &cached = use_dot2 ? soft_wmma_muladd_dot2_call_id : soft_wmma_muladd_f32_call_id;
+++	if (cached)
+++		return cached;
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id bool_type = builder.makeBoolType();
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id v2uint_type = builder.makeVectorType(uint_type, 2);
+++	spv::Id f16_type = builder.makeFloatType(16);
+++	spv::Id f16vec2_type = builder.makeVectorType(f16_type, 2);
+++	spv::Id f32vec4_type = builder.makeVectorType(float_type, 4);
+++	spv::Id acc_type = builder.makeArrayType(float_type, builder.makeUintConstant(8), 0);
+++
+++	builder.addCapability(spv::CapabilityFloat16);
+++	builder.addCapability(spv::CapabilityInt16);
+++	builder.addCapability(spv::CapabilityInt8);
+++	builder.addCapability(spv::CapabilityGroupNonUniform);
+++	builder.addCapability(spv::CapabilityGroupNonUniformShuffle);
+++	if (use_dot2)
+++	{
+++		builder.addExtension("SPV_VALVE_mixed_float_dot_product");
+++		builder.addCapability(spv::Capability(6912)); // DotProductFloat16AccFloat32VALVE
+++	}
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(
+++	    spv::NoPrecision, acc_type,
+++	    use_dot2 ? "SoftWmmaMulAddDot2" : "SoftWmmaMulAddF32",
+++	    { v2uint_type, v2uint_type, acc_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	spv::Id a_param = func->getParamId(0);
+++	spv::Id b_param = func->getParamId(1);
+++	spv::Id c_param = func->getParamId(2);
+++
+++	spv::Id lane_var = module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId);
+++	auto *lane = builder.addInstruction(uint_type, spv::OpLoad);
+++	lane->addIdOperand(lane_var);
+++
+++	auto *half = builder.addInstruction(uint_type, spv::OpShiftRightLogical);
+++	half->addIdOperand(lane->getResultId());
+++	half->addIdOperand(builder.makeUintConstant(4));
+++
+++	auto *base_row = builder.addInstruction(uint_type, spv::OpShiftLeftLogical);
+++	base_row->addIdOperand(half->getResultId());
+++	base_row->addIdOperand(builder.makeUintConstant(3));
+++
+++	auto *is_hi = builder.addInstruction(bool_type, spv::OpINotEqual);
+++	is_hi->addIdOperand(half->getResultId());
+++	is_hi->addIdOperand(builder.makeUintConstant(0));
+++
+++	auto *b_xor = builder.addInstruction(v2uint_type, spv::OpGroupNonUniformShuffleXor);
+++	b_xor->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
+++	b_xor->addIdOperand(b_param);
+++	b_xor->addIdOperand(builder.makeUintConstant(16));
+++
+++	spv::Id b_self_w[2], b_xor_w[2], b_words[4];
+++	for (unsigned k = 0; k < 2; k++)
+++	{
+++		auto *es = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		es->addIdOperand(b_param);
+++		es->addImmediateOperand(k);
+++		b_self_w[k] = es->getResultId();
+++
+++		auto *ex = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		ex->addIdOperand(b_xor->getResultId());
+++		ex->addImmediateOperand(k);
+++		b_xor_w[k] = ex->getResultId();
+++
+++		auto *sel_lo = builder.addInstruction(uint_type, spv::OpSelect);
+++		sel_lo->addIdOperand(is_hi->getResultId());
+++		sel_lo->addIdOperand(b_xor_w[k]);
+++		sel_lo->addIdOperand(b_self_w[k]);
+++		b_words[k] = sel_lo->getResultId();
+++
+++		auto *sel_hi = builder.addInstruction(uint_type, spv::OpSelect);
+++		sel_hi->addIdOperand(is_hi->getResultId());
+++		sel_hi->addIdOperand(b_self_w[k]);
+++		sel_hi->addIdOperand(b_xor_w[k]);
+++		b_words[2 + k] = sel_hi->getResultId();
+++	}
+++
+++	spv::Id bf16[4], bf32[4], bf16_p[8];
+++	for (unsigned p = 0; p < 4; p++)
+++	{
+++		bf16[p] = emit_builder_unpack_fp8x4_to_f16vec4(builder, b_words[p]);
+++		if (use_dot2)
+++		{
+++			auto *sh0 = builder.addInstruction(f16vec2_type, spv::OpVectorShuffle);
+++			sh0->addIdOperand(bf16[p]);
+++			sh0->addIdOperand(bf16[p]);
+++			sh0->addImmediateOperand(0);
+++			sh0->addImmediateOperand(1);
+++			bf16_p[2 * p + 0] = sh0->getResultId();
+++
+++			auto *sh1 = builder.addInstruction(f16vec2_type, spv::OpVectorShuffle);
+++			sh1->addIdOperand(bf16[p]);
+++			sh1->addIdOperand(bf16[p]);
+++			sh1->addImmediateOperand(2);
+++			sh1->addImmediateOperand(3);
+++			bf16_p[2 * p + 1] = sh1->getResultId();
+++		}
+++		else
+++		{
+++			auto *cvt = builder.addInstruction(f32vec4_type, spv::OpFConvert);
+++			cvt->addIdOperand(bf16[p]);
+++			bf32[p] = cvt->getResultId();
+++		}
+++	}
+++
+++	spv::Id glsl450 = use_dot2 ? 0 : builder.import("GLSL.std.450");
+++	spv::Id ptr_f32_fn = builder.makePointer(spv::StorageClassFunction, float_type);
+++	spv::Id c_var = create_variable(spv::StorageClassFunction, acc_type, "wmma_c");
+++	spv::Id out_var = create_variable(spv::StorageClassFunction, acc_type, "wmma_out");
+++
+++	auto *st_c = builder.addInstruction(spv::OpStore);
+++	st_c->addIdOperand(c_var);
+++	st_c->addIdOperand(c_param);
+++
+++	auto *header = func->newBlock(builder.getUniqueId());
+++	auto *body = func->newBlock(builder.getUniqueId());
+++	auto *cont = func->newBlock(builder.getUniqueId());
+++	auto *merge = func->newBlock(builder.getUniqueId());
+++	builder.createBranch(header);
+++
+++	builder.setBuildPoint(header);
+++	auto *phi_i = builder.addInstruction(uint_type, spv::OpPhi);
+++	auto *cmp = builder.addInstruction(bool_type, spv::OpULessThan);
+++	cmp->addIdOperand(phi_i->getResultId());
+++	cmp->addIdOperand(builder.makeUintConstant(8));
+++	builder.createLoopMerge(merge, cont, spv::LoopControlDontUnrollMask);
+++	builder.createConditionalBranch(cmp->getResultId(), body, merge);
+++
+++	builder.setBuildPoint(body);
+++	auto *src_lo = builder.addInstruction(uint_type, spv::OpIAdd);
+++	src_lo->addIdOperand(base_row->getResultId());
+++	src_lo->addIdOperand(phi_i->getResultId());
+++
+++	auto *src_hi = builder.addInstruction(uint_type, spv::OpIAdd);
+++	src_hi->addIdOperand(src_lo->getResultId());
+++	src_hi->addIdOperand(builder.makeUintConstant(16));
+++
+++	auto *a_lo = builder.addInstruction(v2uint_type, spv::OpGroupNonUniformShuffle);
+++	a_lo->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
+++	a_lo->addIdOperand(a_param);
+++	a_lo->addIdOperand(src_lo->getResultId());
+++
+++	auto *a_hi = builder.addInstruction(v2uint_type, spv::OpGroupNonUniformShuffle);
+++	a_hi->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
+++	a_hi->addIdOperand(a_param);
+++	a_hi->addIdOperand(src_hi->getResultId());
+++
+++	spv::Id a_words[4];
+++	for (unsigned k = 0; k < 2; k++)
+++	{
+++		auto *el = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		el->addIdOperand(a_lo->getResultId());
+++		el->addImmediateOperand(k);
+++		a_words[k] = el->getResultId();
+++
+++		auto *eh = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		eh->addIdOperand(a_hi->getResultId());
+++		eh->addImmediateOperand(k);
+++		a_words[2 + k] = eh->getResultId();
+++	}
+++
+++	auto *c_ptr = builder.addInstruction(ptr_f32_fn, spv::OpInBoundsAccessChain);
+++	c_ptr->addIdOperand(c_var);
+++	c_ptr->addIdOperand(phi_i->getResultId());
+++	auto *c_elem = builder.addInstruction(float_type, spv::OpLoad);
+++	c_elem->addIdOperand(c_ptr->getResultId());
+++	spv::Id acc = c_elem->getResultId();
+++
+++	for (unsigned p = 0; p < 4; p++)
+++	{
+++		spv::Id af16 = emit_builder_unpack_fp8x4_to_f16vec4(builder, a_words[p]);
+++		if (use_dot2)
+++		{
+++			auto *sh0 = builder.addInstruction(f16vec2_type, spv::OpVectorShuffle);
+++			sh0->addIdOperand(af16);
+++			sh0->addIdOperand(af16);
+++			sh0->addImmediateOperand(0);
+++			sh0->addImmediateOperand(1);
+++
+++			auto *dot0 = builder.addInstruction(float_type, spv::Op(6916)); // OpFDot2MixAcc32VALVE
+++			dot0->addIdOperand(sh0->getResultId());
+++			dot0->addIdOperand(bf16_p[2 * p + 0]);
+++			dot0->addIdOperand(acc);
+++			acc = dot0->getResultId();
+++
+++			auto *sh1 = builder.addInstruction(f16vec2_type, spv::OpVectorShuffle);
+++			sh1->addIdOperand(af16);
+++			sh1->addIdOperand(af16);
+++			sh1->addImmediateOperand(2);
+++			sh1->addImmediateOperand(3);
+++
+++			auto *dot1 = builder.addInstruction(float_type, spv::Op(6916)); // OpFDot2MixAcc32VALVE
+++			dot1->addIdOperand(sh1->getResultId());
+++			dot1->addIdOperand(bf16_p[2 * p + 1]);
+++			dot1->addIdOperand(acc);
+++			acc = dot1->getResultId();
+++		}
+++		else
+++		{
+++			auto *af32 = builder.addInstruction(f32vec4_type, spv::OpFConvert);
+++			af32->addIdOperand(af16);
+++
+++			for (unsigned e = 0; e < 4; e++)
+++			{
+++				auto *ae = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++				ae->addIdOperand(af32->getResultId());
+++				ae->addImmediateOperand(e);
+++
+++				auto *be = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++				be->addIdOperand(bf32[p]);
+++				be->addImmediateOperand(e);
+++
+++				auto *fma = builder.addInstruction(float_type, spv::OpExtInst);
+++				fma->addIdOperand(glsl450);
+++				fma->addImmediateOperand(GLSLstd450Fma);
+++				fma->addIdOperand(ae->getResultId());
+++				fma->addIdOperand(be->getResultId());
+++				fma->addIdOperand(acc);
+++				acc = fma->getResultId();
+++			}
+++		}
+++	}
+++
+++	auto *out_ptr = builder.addInstruction(ptr_f32_fn, spv::OpInBoundsAccessChain);
+++	out_ptr->addIdOperand(out_var);
+++	out_ptr->addIdOperand(phi_i->getResultId());
+++	auto *st_out = builder.addInstruction(spv::OpStore);
+++	st_out->addIdOperand(out_ptr->getResultId());
+++	st_out->addIdOperand(acc);
+++	builder.createBranch(cont);
+++
+++	builder.setBuildPoint(cont);
+++	auto *next_i = builder.addInstruction(uint_type, spv::OpIAdd);
+++	next_i->addIdOperand(phi_i->getResultId());
+++	next_i->addIdOperand(builder.makeUintConstant(1));
+++	phi_i->addIdOperand(builder.makeUintConstant(0));
+++	phi_i->addIdOperand(entry->getId());
+++	phi_i->addIdOperand(next_i->getResultId());
+++	phi_i->addIdOperand(cont->getId());
+++	builder.createBranch(header);
+++
+++	builder.setBuildPoint(merge);
+++	auto *out = builder.addInstruction(acc_type, spv::OpLoad);
+++	out->addIdOperand(out_var);
+++
+++	builder.makeReturnValue(out->getResultId());
+++	builder.setBuildPoint(current_build_point);
+++	cached = func->getId();
+++	return cached;
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_acc_to_b(SPIRVModule &module)
+++{
+++	if (soft_wmma_acc_to_b_call_id)
+++		return soft_wmma_acc_to_b_call_id;
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id f16_type = builder.makeFloatType(16);
+++	spv::Id u16_type = builder.makeUintType(16);
+++	spv::Id u8_type = builder.makeUintType(8);
+++	spv::Id v2uint_type = builder.makeVectorType(uint_type, 2);
+++	spv::Id f16vec2_type = builder.makeVectorType(f16_type, 2);
+++	spv::Id u16vec2_type = builder.makeVectorType(u16_type, 2);
+++	spv::Id u8vec2_type = builder.makeVectorType(u8_type, 2);
+++	spv::Id u8vec4_type = builder.makeVectorType(u8_type, 4);
+++	spv::Id acc_type = builder.makeArrayType(float_type, builder.makeUintConstant(8), 0);
+++
+++	builder.addCapability(spv::CapabilityFloat16);
+++	builder.addCapability(spv::CapabilityInt16);
+++	builder.addCapability(spv::CapabilityInt8);
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(spv::NoPrecision, v2uint_type, "SoftWmmaAccToB", { acc_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	spv::Id acc_param = func->getParamId(0);
+++	spv::Id glsl450 = builder.import("GLSL.std.450");
+++	spv::Id min_c = builder.makeFloatConstant(-448.0f);
+++	spv::Id max_c = builder.makeFloatConstant(448.0f);
+++
+++	spv::Id words[2];
+++	for (unsigned j = 0; j < 2; j++)
+++	{
+++		spv::Id bytes[4];
+++		for (unsigned k = 0; k < 2; k++)
+++		{
+++			spv::Id f16s[2];
+++			for (unsigned e = 0; e < 2; e++)
+++			{
+++				auto *ext = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++				ext->addIdOperand(acc_param);
+++				ext->addImmediateOperand(4 * j + 2 * k + e);
+++
+++				auto *clamped = builder.addInstruction(float_type, spv::OpExtInst);
+++				clamped->addIdOperand(glsl450);
+++				clamped->addImmediateOperand(GLSLstd450NClamp);
+++				clamped->addIdOperand(ext->getResultId());
+++				clamped->addIdOperand(min_c);
+++				clamped->addIdOperand(max_c);
+++
+++				auto *to_f16 = builder.addInstruction(f16_type, spv::OpFConvert);
+++				to_f16->addIdOperand(clamped->getResultId());
+++				f16s[e] = to_f16->getResultId();
+++			}
+++
+++			auto *pair = builder.addInstruction(f16vec2_type, spv::OpCompositeConstruct);
+++			pair->addIdOperand(f16s[0]);
+++			pair->addIdOperand(f16s[1]);
+++
+++			auto *bitcast = builder.addInstruction(u16vec2_type, spv::OpBitcast);
+++			bitcast->addIdOperand(pair->getResultId());
+++
+++			auto *sign_shift = builder.addInstruction(u16vec2_type, spv::OpShiftRightLogical);
+++			sign_shift->addIdOperand(bitcast->getResultId());
+++			sign_shift->addIdOperand(make_u16vec_constant(builder, 8, true));
+++
+++			auto *sign_bit = builder.addInstruction(u16vec2_type, spv::OpBitwiseAnd);
+++			sign_bit->addIdOperand(sign_shift->getResultId());
+++			sign_bit->addIdOperand(make_u16vec_constant(builder, 0x80, true));
+++
+++			auto *scale_to_denorm = builder.addInstruction(f16vec2_type, spv::OpFMul);
+++			scale_to_denorm->addIdOperand(pair->getResultId());
+++			scale_to_denorm->addIdOperand(make_f16vec_constant(builder, 0x1c00 /* 1 / 256 */, true));
+++
+++			auto *bitcast_int = builder.addInstruction(u16vec2_type, spv::OpBitcast);
+++			bitcast_int->addIdOperand(scale_to_denorm->getResultId());
+++
+++			auto *round_bits = builder.addInstruction(u16vec2_type, spv::OpIAdd);
+++			round_bits->addIdOperand(bitcast_int->getResultId());
+++			round_bits->addIdOperand(make_u16vec_constant(builder, 0x3f, true));
+++
+++			auto *quant = builder.addInstruction(u16vec2_type, spv::OpShiftRightLogical);
+++			quant->addIdOperand(round_bits->getResultId());
+++			quant->addIdOperand(make_u16vec_constant(builder, 7, true));
+++
+++			auto *or_sign = builder.addInstruction(u16vec2_type, spv::OpBitwiseOr);
+++			or_sign->addIdOperand(quant->getResultId());
+++			or_sign->addIdOperand(sign_bit->getResultId());
+++
+++			auto *trunc = builder.addInstruction(u8vec2_type, spv::OpUConvert);
+++			trunc->addIdOperand(or_sign->getResultId());
+++
+++			for (unsigned e = 0; e < 2; e++)
+++			{
+++				auto *eb = builder.addInstruction(u8_type, spv::OpCompositeExtract);
+++				eb->addIdOperand(trunc->getResultId());
+++				eb->addImmediateOperand(e);
+++				bytes[2 * k + e] = eb->getResultId();
+++			}
+++		}
+++
+++		auto *v4 = builder.addInstruction(u8vec4_type, spv::OpCompositeConstruct);
+++		for (unsigned b = 0; b < 4; b++)
+++			v4->addIdOperand(bytes[b]);
+++
+++		auto *w = builder.addInstruction(uint_type, spv::OpBitcast);
+++		w->addIdOperand(v4->getResultId());
+++		words[j] = w->getResultId();
+++	}
+++
+++	auto *out = builder.addInstruction(v2uint_type, spv::OpCompositeConstruct);
+++	out->addIdOperand(words[0]);
+++	out->addIdOperand(words[1]);
+++
+++	builder.makeReturnValue(out->getResultId());
+++	builder.setBuildPoint(current_build_point);
+++	soft_wmma_acc_to_b_call_id = func->getId();
+++	return soft_wmma_acc_to_b_call_id;
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_b_to_acc(SPIRVModule &module)
+++{
+++	if (soft_wmma_b_to_acc_call_id)
+++		return soft_wmma_b_to_acc_call_id;
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id v2uint_type = builder.makeVectorType(uint_type, 2);
+++	spv::Id f32vec4_type = builder.makeVectorType(float_type, 4);
+++	spv::Id acc_type = builder.makeArrayType(float_type, builder.makeUintConstant(8), 0);
+++
+++	builder.addCapability(spv::CapabilityFloat16);
+++	builder.addCapability(spv::CapabilityInt16);
+++	builder.addCapability(spv::CapabilityInt8);
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(spv::NoPrecision, acc_type, "SoftWmmaBToAcc", { v2uint_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	spv::Id b_param = func->getParamId(0);
+++	spv::Id elems[8];
+++
+++	for (unsigned j = 0; j < 2; j++)
+++	{
+++		auto *w = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		w->addIdOperand(b_param);
+++		w->addImmediateOperand(j);
+++
+++		spv::Id f16v4 = emit_builder_unpack_fp8x4_to_f16vec4(builder, w->getResultId());
+++		auto *f32v4 = builder.addInstruction(f32vec4_type, spv::OpFConvert);
+++		f32v4->addIdOperand(f16v4);
+++
+++		for (unsigned e = 0; e < 4; e++)
+++		{
+++			auto *ef = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++			ef->addIdOperand(f32v4->getResultId());
+++			ef->addImmediateOperand(e);
+++			elems[4 * j + e] = ef->getResultId();
+++		}
+++	}
+++
+++	auto *out = builder.addInstruction(acc_type, spv::OpCompositeConstruct);
+++	for (unsigned i = 0; i < 8; i++)
+++		out->addIdOperand(elems[i]);
+++
+++	builder.makeReturnValue(out->getResultId());
+++	builder.setBuildPoint(current_build_point);
+++	soft_wmma_b_to_acc_call_id = func->getId();
+++	return soft_wmma_b_to_acc_call_id;
+++}
+++
+++static spv::Id emit_builder_quantize_8_f32_to_v3uint(spv::Builder &builder, spv::Id glsl450,
+++                                                     spv::Id v0_f32v4, spv::Id v1_f32v4)
+++{
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id bool_type = builder.makeBoolType();
+++	spv::Id f32vec4_type = builder.makeVectorType(float_type, 4);
+++	spv::Id i8_type = builder.makeIntType(8);
+++	spv::Id i8vec4_type = builder.makeVectorType(i8_type, 4);
+++	spv::Id v3uint_type = builder.makeVectorType(uint_type, 3);
+++
+++	auto *abs0 = builder.addInstruction(f32vec4_type, spv::OpExtInst);
+++	abs0->addIdOperand(glsl450);
+++	abs0->addImmediateOperand(GLSLstd450FAbs);
+++	abs0->addIdOperand(v0_f32v4);
+++
+++	auto *abs1 = builder.addInstruction(f32vec4_type, spv::OpExtInst);
+++	abs1->addIdOperand(glsl450);
+++	abs1->addImmediateOperand(GLSLstd450FAbs);
+++	abs1->addIdOperand(v1_f32v4);
+++
+++	auto *m4 = builder.addInstruction(f32vec4_type, spv::OpExtInst);
+++	m4->addIdOperand(glsl450);
+++	m4->addImmediateOperand(GLSLstd450NMax);
+++	m4->addIdOperand(abs0->getResultId());
+++	m4->addIdOperand(abs1->getResultId());
+++
+++	spv::Id mc[4];
+++	for (unsigned e = 0; e < 4; e++)
+++	{
+++		auto *ext = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++		ext->addIdOperand(m4->getResultId());
+++		ext->addImmediateOperand(e);
+++		mc[e] = ext->getResultId();
+++	}
+++	auto *m01 = builder.addInstruction(float_type, spv::OpExtInst);
+++	m01->addIdOperand(glsl450);
+++	m01->addImmediateOperand(GLSLstd450NMax);
+++	m01->addIdOperand(mc[0]);
+++	m01->addIdOperand(mc[1]);
+++
+++	auto *m23 = builder.addInstruction(float_type, spv::OpExtInst);
+++	m23->addIdOperand(glsl450);
+++	m23->addImmediateOperand(GLSLstd450NMax);
+++	m23->addIdOperand(mc[2]);
+++	m23->addIdOperand(mc[3]);
+++
+++	auto *max8 = builder.addInstruction(float_type, spv::OpExtInst);
+++	max8->addIdOperand(glsl450);
+++	max8->addImmediateOperand(GLSLstd450NMax);
+++	max8->addIdOperand(m01->getResultId());
+++	max8->addIdOperand(m23->getResultId());
+++
+++	auto *max_other = builder.addInstruction(float_type, spv::OpGroupNonUniformShuffleXor);
+++	max_other->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
+++	max_other->addIdOperand(max8->getResultId());
+++	max_other->addIdOperand(builder.makeUintConstant(16));
+++
+++	auto *max16 = builder.addInstruction(float_type, spv::OpExtInst);
+++	max16->addIdOperand(glsl450);
+++	max16->addImmediateOperand(GLSLstd450NMax);
+++	max16->addIdOperand(max8->getResultId());
+++	max16->addIdOperand(max_other->getResultId());
+++
+++	auto *is_zero = builder.addInstruction(bool_type, spv::OpFOrdLessThanEqual);
+++	is_zero->addIdOperand(max16->getResultId());
+++	is_zero->addIdOperand(builder.makeFloatConstant(1e-12f));
+++
+++	auto *safe_max = builder.addInstruction(float_type, spv::OpSelect);
+++	safe_max->addIdOperand(is_zero->getResultId());
+++	safe_max->addIdOperand(builder.makeFloatConstant(1.0f));
+++	safe_max->addIdOperand(max16->getResultId());
+++
+++	auto *raw_inv = builder.addInstruction(float_type, spv::OpFDiv);
+++	raw_inv->addIdOperand(builder.makeFloatConstant(127.0f));
+++	raw_inv->addIdOperand(safe_max->getResultId());
+++
+++	auto *inv_scale = builder.addInstruction(float_type, spv::OpSelect);
+++	inv_scale->addIdOperand(is_zero->getResultId());
+++	inv_scale->addIdOperand(builder.makeFloatConstant(0.0f));
+++	inv_scale->addIdOperand(raw_inv->getResultId());
+++
+++	auto *b_scale = builder.addInstruction(float_type, spv::OpFMul);
+++	b_scale->addIdOperand(max16->getResultId());
+++	b_scale->addIdOperand(builder.makeFloatConstant(1.0f / 127.0f));
+++
+++	auto *scale_bits = builder.addInstruction(uint_type, spv::OpBitcast);
+++	scale_bits->addIdOperand(b_scale->getResultId());
+++
+++	spv::Id c_m127 = builder.makeFloatConstant(-127.0f);
+++	spv::Id c_p127 = builder.makeFloatConstant(127.0f);
+++	spv::Id v_m127 = builder.makeCompositeConstant(f32vec4_type, { c_m127, c_m127, c_m127, c_m127 });
+++	spv::Id v_p127 = builder.makeCompositeConstant(f32vec4_type, { c_p127, c_p127, c_p127, c_p127 });
+++
+++	spv::Id src_vecs[2] = { v0_f32v4, v1_f32v4 };
+++	spv::Id q_words[2];
+++	for (unsigned j = 0; j < 2; j++)
+++	{
+++		auto *scaled = builder.addInstruction(f32vec4_type, spv::OpVectorTimesScalar);
+++		scaled->addIdOperand(src_vecs[j]);
+++		scaled->addIdOperand(inv_scale->getResultId());
+++
+++		auto *clamped = builder.addInstruction(f32vec4_type, spv::OpExtInst);
+++		clamped->addIdOperand(glsl450);
+++		clamped->addImmediateOperand(GLSLstd450NClamp);
+++		clamped->addIdOperand(scaled->getResultId());
+++		clamped->addIdOperand(v_m127);
+++		clamped->addIdOperand(v_p127);
+++
+++		auto *rounded = builder.addInstruction(f32vec4_type, spv::OpExtInst);
+++		rounded->addIdOperand(glsl450);
+++		rounded->addImmediateOperand(GLSLstd450RoundEven);
+++		rounded->addIdOperand(clamped->getResultId());
+++
+++		auto *i8v = builder.addInstruction(i8vec4_type, spv::OpConvertFToS);
+++		i8v->addIdOperand(rounded->getResultId());
+++
+++		auto *packed = builder.addInstruction(uint_type, spv::OpBitcast);
+++		packed->addIdOperand(i8v->getResultId());
+++		q_words[j] = packed->getResultId();
+++	}
+++
+++	auto *out = builder.addInstruction(v3uint_type, spv::OpCompositeConstruct);
+++	out->addIdOperand(q_words[0]);
+++	out->addIdOperand(q_words[1]);
+++	out->addIdOperand(scale_bits->getResultId());
+++	return out->getResultId();
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_muladd_int8(SPIRVModule &module)
+++{
+++	if (soft_wmma_muladd_int8_call_id)
+++		return soft_wmma_muladd_int8_call_id;
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id int_type = builder.makeIntType(32);
+++	spv::Id bool_type = builder.makeBoolType();
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id v2uint_type = builder.makeVectorType(uint_type, 2);
+++	spv::Id v3uint_type = builder.makeVectorType(uint_type, 3);
+++	spv::Id acc_type = builder.makeArrayType(float_type, builder.makeUintConstant(8), 0);
+++
+++	builder.addCapability(spv::CapabilityGroupNonUniform);
+++	builder.addCapability(spv::CapabilityGroupNonUniformShuffle);
+++	builder.addExtension("SPV_KHR_integer_dot_product");
+++	builder.addCapability(spv::CapabilityDotProduct);
+++	builder.addCapability(spv::CapabilityDotProductInput4x8BitPacked);
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(
+++	    spv::NoPrecision, acc_type, "SoftWmmaMulAddInt8",
+++	    { v3uint_type, v3uint_type, acc_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	spv::Id a_param = func->getParamId(0);
+++	spv::Id b_param = func->getParamId(1);
+++	spv::Id c_param = func->getParamId(2);
+++	spv::Id glsl450 = builder.import("GLSL.std.450");
+++
+++	spv::Id lane_var = module.get_builtin_shader_input(spv::BuiltInSubgroupLocalInvocationId);
+++	auto *lane = builder.addInstruction(uint_type, spv::OpLoad);
+++	lane->addIdOperand(lane_var);
+++
+++	auto *half = builder.addInstruction(uint_type, spv::OpShiftRightLogical);
+++	half->addIdOperand(lane->getResultId());
+++	half->addIdOperand(builder.makeUintConstant(4));
+++
+++	auto *base_row = builder.addInstruction(uint_type, spv::OpShiftLeftLogical);
+++	base_row->addIdOperand(half->getResultId());
+++	base_row->addIdOperand(builder.makeUintConstant(3));
+++
+++	auto *is_hi = builder.addInstruction(bool_type, spv::OpINotEqual);
+++	is_hi->addIdOperand(half->getResultId());
+++	is_hi->addIdOperand(builder.makeUintConstant(0));
+++
+++	auto *b_q = builder.addInstruction(v2uint_type, spv::OpVectorShuffle);
+++	b_q->addIdOperand(b_param);
+++	b_q->addIdOperand(b_param);
+++	b_q->addImmediateOperand(0);
+++	b_q->addImmediateOperand(1);
+++
+++	auto *b_scale_bits = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++	b_scale_bits->addIdOperand(b_param);
+++	b_scale_bits->addImmediateOperand(2);
+++
+++	auto *b_scale = builder.addInstruction(float_type, spv::OpBitcast);
+++	b_scale->addIdOperand(b_scale_bits->getResultId());
+++
+++	auto *a_q = builder.addInstruction(v2uint_type, spv::OpVectorShuffle);
+++	a_q->addIdOperand(a_param);
+++	a_q->addIdOperand(a_param);
+++	a_q->addImmediateOperand(0);
+++	a_q->addImmediateOperand(1);
+++
+++	auto *b_xor = builder.addInstruction(v2uint_type, spv::OpGroupNonUniformShuffleXor);
+++	b_xor->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
+++	b_xor->addIdOperand(b_q->getResultId());
+++	b_xor->addIdOperand(builder.makeUintConstant(16));
+++
+++	spv::Id b_words[4];
+++	for (unsigned k = 0; k < 2; k++)
+++	{
+++		auto *es = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		es->addIdOperand(b_q->getResultId());
+++		es->addImmediateOperand(k);
+++
+++		auto *ex = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		ex->addIdOperand(b_xor->getResultId());
+++		ex->addImmediateOperand(k);
+++
+++		auto *sel_lo = builder.addInstruction(uint_type, spv::OpSelect);
+++		sel_lo->addIdOperand(is_hi->getResultId());
+++		sel_lo->addIdOperand(ex->getResultId());
+++		sel_lo->addIdOperand(es->getResultId());
+++		b_words[k] = sel_lo->getResultId();
+++
+++		auto *sel_hi = builder.addInstruction(uint_type, spv::OpSelect);
+++		sel_hi->addIdOperand(is_hi->getResultId());
+++		sel_hi->addIdOperand(es->getResultId());
+++		sel_hi->addIdOperand(ex->getResultId());
+++		b_words[2 + k] = sel_hi->getResultId();
+++	}
+++
+++	spv::Id results[8];
+++	for (unsigned i = 0; i < 8; i++)
+++	{
+++		auto *src_lo = builder.addInstruction(uint_type, spv::OpIAdd);
+++		src_lo->addIdOperand(base_row->getResultId());
+++		src_lo->addIdOperand(builder.makeUintConstant(i));
+++
+++		auto *src_hi = builder.addInstruction(uint_type, spv::OpIAdd);
+++		src_hi->addIdOperand(src_lo->getResultId());
+++		src_hi->addIdOperand(builder.makeUintConstant(16));
+++
+++		auto *a_lo = builder.addInstruction(v3uint_type, spv::OpGroupNonUniformShuffle);
+++		a_lo->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
+++		a_lo->addIdOperand(a_param);
+++		a_lo->addIdOperand(src_lo->getResultId());
+++
+++		auto *a_hi = builder.addInstruction(v2uint_type, spv::OpGroupNonUniformShuffle);
+++		a_hi->addIdOperand(builder.makeUintConstant(spv::ScopeSubgroup));
+++		a_hi->addIdOperand(a_q->getResultId());
+++		a_hi->addIdOperand(src_hi->getResultId());
+++
+++		spv::Id a_words[4];
+++		for (unsigned k = 0; k < 2; k++)
+++		{
+++			auto *el = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++			el->addIdOperand(a_lo->getResultId());
+++			el->addImmediateOperand(k);
+++			a_words[k] = el->getResultId();
+++
+++			auto *eh = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++			eh->addIdOperand(a_hi->getResultId());
+++			eh->addImmediateOperand(k);
+++			a_words[2 + k] = eh->getResultId();
+++		}
+++
+++		auto *a_sc_bits = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		a_sc_bits->addIdOperand(a_lo->getResultId());
+++		a_sc_bits->addImmediateOperand(2);
+++
+++		auto *a_scale = builder.addInstruction(float_type, spv::OpBitcast);
+++		a_scale->addIdOperand(a_sc_bits->getResultId());
+++
+++		auto *dot0 = builder.addInstruction(int_type, spv::OpSDot);
+++		dot0->addIdOperand(a_words[0]);
+++		dot0->addIdOperand(b_words[0]);
+++		dot0->addImmediateOperand(spv::PackedVectorFormatPackedVectorFormat4x8Bit);
+++		spv::Id sum_i32 = dot0->getResultId();
+++
+++		for (unsigned p = 1; p < 4; p++)
+++		{
+++			auto *dotp = builder.addInstruction(int_type, spv::OpSDotAccSat);
+++			dotp->addIdOperand(a_words[p]);
+++			dotp->addIdOperand(b_words[p]);
+++			dotp->addIdOperand(sum_i32);
+++			dotp->addImmediateOperand(spv::PackedVectorFormatPackedVectorFormat4x8Bit);
+++			sum_i32 = dotp->getResultId();
+++		}
+++
+++		auto *sum_f32 = builder.addInstruction(float_type, spv::OpConvertSToF);
+++		sum_f32->addIdOperand(sum_i32);
+++
+++		auto *ab_scale = builder.addInstruction(float_type, spv::OpFMul);
+++		ab_scale->addIdOperand(a_scale->getResultId());
+++		ab_scale->addIdOperand(b_scale->getResultId());
+++
+++		auto *c_elem = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++		c_elem->addIdOperand(c_param);
+++		c_elem->addImmediateOperand(i);
+++
+++		auto *fma = builder.addInstruction(float_type, spv::OpExtInst);
+++		fma->addIdOperand(glsl450);
+++		fma->addImmediateOperand(GLSLstd450Fma);
+++		fma->addIdOperand(sum_f32->getResultId());
+++		fma->addIdOperand(ab_scale->getResultId());
+++		fma->addIdOperand(c_elem->getResultId());
+++
+++		results[i] = fma->getResultId();
+++	}
+++
+++	auto *out = builder.addInstruction(acc_type, spv::OpCompositeConstruct);
+++	for (unsigned i = 0; i < 8; i++)
+++		out->addIdOperand(results[i]);
+++
+++	builder.makeReturnValue(out->getResultId());
+++	builder.setBuildPoint(current_build_point);
+++	soft_wmma_muladd_int8_call_id = func->getId();
+++	return soft_wmma_muladd_int8_call_id;
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_fp8_to_int8_b(SPIRVModule &module)
+++{
+++	if (soft_wmma_fp8_to_int8_b_call_id)
+++		return soft_wmma_fp8_to_int8_b_call_id;
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id v2uint_type = builder.makeVectorType(uint_type, 2);
+++	spv::Id v3uint_type = builder.makeVectorType(uint_type, 3);
+++	spv::Id f32vec4_type = builder.makeVectorType(float_type, 4);
+++
+++	builder.addCapability(spv::CapabilityFloat16);
+++	builder.addCapability(spv::CapabilityInt16);
+++	builder.addCapability(spv::CapabilityInt8);
+++	builder.addCapability(spv::CapabilityGroupNonUniform);
+++	builder.addCapability(spv::CapabilityGroupNonUniformShuffle);
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(
+++	    spv::NoPrecision, v3uint_type, "SoftWmmaFp8ToInt8B", { v2uint_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	spv::Id glsl450 = builder.import("GLSL.std.450");
+++	spv::Id fp8_param = func->getParamId(0);
+++
+++	spv::Id f32v[2];
+++	for (unsigned j = 0; j < 2; j++)
+++	{
+++		auto *w = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		w->addIdOperand(fp8_param);
+++		w->addImmediateOperand(j);
+++		spv::Id f16v4 = emit_builder_unpack_fp8x4_to_f16vec4(builder, w->getResultId());
+++		auto *cvt = builder.addInstruction(f32vec4_type, spv::OpFConvert);
+++		cvt->addIdOperand(f16v4);
+++		f32v[j] = cvt->getResultId();
+++	}
+++
+++	spv::Id res = emit_builder_quantize_8_f32_to_v3uint(builder, glsl450, f32v[0], f32v[1]);
+++	builder.makeReturnValue(res);
+++	builder.setBuildPoint(current_build_point);
+++	soft_wmma_fp8_to_int8_b_call_id = func->getId();
+++	return soft_wmma_fp8_to_int8_b_call_id;
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_acc_to_int8_b(SPIRVModule &module)
+++{
+++	if (soft_wmma_acc_to_int8_b_call_id)
+++		return soft_wmma_acc_to_int8_b_call_id;
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id v3uint_type = builder.makeVectorType(uint_type, 3);
+++	spv::Id f32vec4_type = builder.makeVectorType(float_type, 4);
+++	spv::Id acc_type = builder.makeArrayType(float_type, builder.makeUintConstant(8), 0);
+++
+++	builder.addCapability(spv::CapabilityInt8);
+++	builder.addCapability(spv::CapabilityGroupNonUniform);
+++	builder.addCapability(spv::CapabilityGroupNonUniformShuffle);
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(
+++	    spv::NoPrecision, v3uint_type, "SoftWmmaAccToInt8B", { acc_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	spv::Id glsl450 = builder.import("GLSL.std.450");
+++	spv::Id acc_param = func->getParamId(0);
+++	spv::Id min_c = builder.makeFloatConstant(-448.0f);
+++	spv::Id max_c = builder.makeFloatConstant(448.0f);
+++	spv::Id v_min = builder.makeCompositeConstant(f32vec4_type, { min_c, min_c, min_c, min_c });
+++	spv::Id v_max = builder.makeCompositeConstant(f32vec4_type, { max_c, max_c, max_c, max_c });
+++
+++	spv::Id f32v[2];
+++	for (unsigned j = 0; j < 2; j++)
+++	{
+++		spv::Id es[4];
+++		for (unsigned e = 0; e < 4; e++)
+++		{
+++			auto *ext = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++			ext->addIdOperand(acc_param);
+++			ext->addImmediateOperand(4 * j + e);
+++			es[e] = ext->getResultId();
+++		}
+++		auto *v4 = builder.addInstruction(f32vec4_type, spv::OpCompositeConstruct);
+++		for (unsigned e = 0; e < 4; e++)
+++			v4->addIdOperand(es[e]);
+++		auto *clamped = builder.addInstruction(f32vec4_type, spv::OpExtInst);
+++		clamped->addIdOperand(glsl450);
+++		clamped->addImmediateOperand(GLSLstd450NClamp);
+++		clamped->addIdOperand(v4->getResultId());
+++		clamped->addIdOperand(v_min);
+++		clamped->addIdOperand(v_max);
+++		f32v[j] = clamped->getResultId();
+++	}
+++
+++	spv::Id res = emit_builder_quantize_8_f32_to_v3uint(builder, glsl450, f32v[0], f32v[1]);
+++	builder.makeReturnValue(res);
+++	builder.setBuildPoint(current_build_point);
+++	soft_wmma_acc_to_int8_b_call_id = func->getId();
+++	return soft_wmma_acc_to_int8_b_call_id;
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_int8_b_to_acc(SPIRVModule &module)
+++{
+++	if (soft_wmma_int8_b_to_acc_call_id)
+++		return soft_wmma_int8_b_to_acc_call_id;
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id i8_type = builder.makeIntType(8);
+++	spv::Id i8vec4_type = builder.makeVectorType(i8_type, 4);
+++	spv::Id v3uint_type = builder.makeVectorType(uint_type, 3);
+++	spv::Id f32vec4_type = builder.makeVectorType(float_type, 4);
+++	spv::Id acc_type = builder.makeArrayType(float_type, builder.makeUintConstant(8), 0);
+++
+++	builder.addCapability(spv::CapabilityInt8);
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(
+++	    spv::NoPrecision, acc_type, "SoftWmmaInt8BToAcc", { v3uint_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	spv::Id b_param = func->getParamId(0);
+++	auto *sc_bits = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++	sc_bits->addIdOperand(b_param);
+++	sc_bits->addImmediateOperand(2);
+++	auto *sc = builder.addInstruction(float_type, spv::OpBitcast);
+++	sc->addIdOperand(sc_bits->getResultId());
+++
+++	spv::Id elems[8];
+++	for (unsigned j = 0; j < 2; j++)
+++	{
+++		auto *w = builder.addInstruction(uint_type, spv::OpCompositeExtract);
+++		w->addIdOperand(b_param);
+++		w->addImmediateOperand(j);
+++
+++		auto *i8v = builder.addInstruction(i8vec4_type, spv::OpBitcast);
+++		i8v->addIdOperand(w->getResultId());
+++
+++		auto *f32v = builder.addInstruction(f32vec4_type, spv::OpConvertSToF);
+++		f32v->addIdOperand(i8v->getResultId());
+++
+++		auto *scaled = builder.addInstruction(f32vec4_type, spv::OpVectorTimesScalar);
+++		scaled->addIdOperand(f32v->getResultId());
+++		scaled->addIdOperand(sc->getResultId());
+++
+++		for (unsigned e = 0; e < 4; e++)
+++		{
+++			auto *ef = builder.addInstruction(float_type, spv::OpCompositeExtract);
+++			ef->addIdOperand(scaled->getResultId());
+++			ef->addImmediateOperand(e);
+++			elems[4 * j + e] = ef->getResultId();
+++		}
+++	}
+++
+++	auto *out = builder.addInstruction(acc_type, spv::OpCompositeConstruct);
+++	for (unsigned i = 0; i < 8; i++)
+++		out->addIdOperand(elems[i]);
+++
+++	builder.makeReturnValue(out->getResultId());
+++	builder.setBuildPoint(current_build_point);
+++	soft_wmma_int8_b_to_acc_call_id = func->getId();
+++	return soft_wmma_int8_b_to_acc_call_id;
+++}
+++
+++spv::Id SPIRVModule::Impl::build_soft_wmma_int8_b_to_fp8(SPIRVModule &module)
+++{
+++	if (soft_wmma_int8_b_to_fp8_call_id)
+++		return soft_wmma_int8_b_to_fp8_call_id;
+++
+++	spv::Id b_to_acc_id = build_soft_wmma_int8_b_to_acc(module);
+++	spv::Id acc_to_b_id = build_soft_wmma_acc_to_b(module);
+++
+++	auto *current_build_point = builder.getBuildPoint();
+++	spv::Id uint_type = builder.makeUintType(32);
+++	spv::Id float_type = builder.makeFloatType(32);
+++	spv::Id v2uint_type = builder.makeVectorType(uint_type, 2);
+++	spv::Id v3uint_type = builder.makeVectorType(uint_type, 3);
+++	spv::Id acc_type = builder.makeArrayType(float_type, builder.makeUintConstant(8), 0);
+++
+++	spv::Block *entry = nullptr;
+++	auto *func = builder.makeFunctionEntry(
+++	    spv::NoPrecision, v2uint_type, "SoftWmmaInt8BToFp8", { v3uint_type }, {}, &entry);
+++	builder.setBuildPoint(entry);
+++
+++	auto *acc = builder.addInstruction(acc_type, spv::OpFunctionCall);
+++	acc->addIdOperand(b_to_acc_id);
+++	acc->addIdOperand(func->getParamId(0));
+++
+++	auto *fp8 = builder.addInstruction(v2uint_type, spv::OpFunctionCall);
+++	fp8->addIdOperand(acc_to_b_id);
+++	fp8->addIdOperand(acc->getResultId());
+++
+++	builder.makeReturnValue(fp8->getResultId());
+++	builder.setBuildPoint(current_build_point);
+++	soft_wmma_int8_b_to_fp8_call_id = func->getId();
+++	return soft_wmma_int8_b_to_fp8_call_id;
+++}
+++
++ spv::Id SPIRVModule::Impl::get_helper_call_id(SPIRVModule &module, HelperCall call,
++                                               const spv::Id *aux_ids, uint32_t aux_ids_count)
++ {
++@@ -3292,6 +4313,24 @@ spv::Id SPIRVModule::Impl::get_helper_call_id(SPIRVModule &module, HelperCall ca
++ 		return build_fp16_to_fp8(module, aux_ids, aux_ids_count, false);
++ 	case HelperCall::CoopMatTransfer:
++ 		return build_coop_mat_transfer(module, aux_ids, aux_ids_count);
+++	case HelperCall::SoftWmmaMulAddF32:
+++		return build_soft_wmma_muladd(module, false);
+++	case HelperCall::SoftWmmaMulAddDot2:
+++		return build_soft_wmma_muladd(module, true);
+++	case HelperCall::SoftWmmaMulAddInt8:
+++		return build_soft_wmma_muladd_int8(module);
+++	case HelperCall::SoftWmmaAccToB:
+++		return build_soft_wmma_acc_to_b(module);
+++	case HelperCall::SoftWmmaBToAcc:
+++		return build_soft_wmma_b_to_acc(module);
+++	case HelperCall::SoftWmmaFp8ToInt8B:
+++		return build_soft_wmma_fp8_to_int8_b(module);
+++	case HelperCall::SoftWmmaAccToInt8B:
+++		return build_soft_wmma_acc_to_int8_b(module);
+++	case HelperCall::SoftWmmaInt8BToAcc:
+++		return build_soft_wmma_int8_b_to_acc(module);
+++	case HelperCall::SoftWmmaInt8BToFp8:
+++		return build_soft_wmma_int8_b_to_fp8(module);
++ 	default:
++ 		break;
++ 	}
++@@ -3667,16 +4706,50 @@ void SPIRVModule::Impl::emit_basic_block(CFGNode *node)
++ 	spv::Id rewrite_phi_incoming_from = node->id;
++ 	spv::Id rewrite_phi_incoming_to = 0;
++ 
+++	const auto loop_contains_soft_wmma = [&]() -> bool {
+++		if (!soft_wmma_muladd_int8_call_id)
+++			return false;
+++		UnorderedSet<const CFGNode *> visited;
+++		Vector<const CFGNode *> stack;
+++		stack.push_back(node);
+++		visited.insert(node);
+++		while (!stack.empty())
+++		{
+++			const CFGNode *cur = stack.back();
+++			stack.pop_back();
+++			for (const auto *op : cur->ir.operations)
+++			{
+++				if (op->op == spv::OpFunctionCall && op->num_arguments() > 0 &&
+++				    op->argument(0) == soft_wmma_muladd_int8_call_id)
+++					return true;
+++			}
+++			const auto push_succ = [&](const CFGNode *s) {
+++				if (s && s != ir.merge_info.merge_block && visited.insert(s).second)
+++					stack.push_back(s);
+++			};
+++			push_succ(cur->ir.terminator.direct_block);
+++			push_succ(cur->ir.terminator.true_block);
+++			push_succ(cur->ir.terminator.false_block);
+++			for (const auto &c : cur->ir.terminator.cases)
+++				push_succ(c.node);
+++		}
+++		return false;
+++	};
+++
++ 	const auto emit_loop_header = [&](spv::Block *replacement_continue_bb) {
++ 		auto *continue_bb = ir.merge_info.continue_block ? get_spv_block(ir.merge_info.continue_block) : nullptr;
++ 		if (replacement_continue_bb)
++ 			continue_bb = replacement_continue_bb;
++ 
+++		unsigned loop_ctrl = ir.merge_info.loop_control_mask;
+++		if (loop_contains_soft_wmma())
+++			loop_ctrl |= spv::LoopControlDontUnrollMask;
+++
++ 		if (ir.merge_info.merge_block && ir.merge_info.continue_block)
++ 		{
++ 			builder.createLoopMerge(get_spv_block(ir.merge_info.merge_block),
++ 			                        continue_bb,
++-			                        ir.merge_info.loop_control_mask);
+++			                        loop_ctrl);
++ 		}
++ 		else if (ir.merge_info.merge_block)
++ 		{
++@@ -3684,7 +4757,7 @@ void SPIRVModule::Impl::emit_basic_block(CFGNode *node)
++ 			builder.setBuildPoint(continue_bb);
++ 			builder.createBranch(get_spv_block(node));
++ 			builder.setBuildPoint(bb);
++-			builder.createLoopMerge(get_spv_block(ir.merge_info.merge_block), continue_bb, 0);
+++			builder.createLoopMerge(get_spv_block(ir.merge_info.merge_block), continue_bb, loop_ctrl);
++ 		}
++ 		else if (ir.merge_info.continue_block)
++ 		{
++@@ -3692,7 +4765,7 @@ void SPIRVModule::Impl::emit_basic_block(CFGNode *node)
++ 			builder.setBuildPoint(merge_bb);
++ 			builder.createUnreachable();
++ 			builder.setBuildPoint(bb);
++-			builder.createLoopMerge(merge_bb, continue_bb, 0);
+++			builder.createLoopMerge(merge_bb, continue_bb, loop_ctrl);
++ 		}
++ 	};
++ 
++diff --git a/spirv_module.hpp b/spirv_module.hpp
++index 2d53ac6..b6a7d73 100644
++--- a/spirv_module.hpp
+++++ b/spirv_module.hpp
++@@ -87,6 +87,15 @@ enum class HelperCall
++ 	CoopMatTransfer,
++ 	CoopMatSaturationFixup,
++ 	CoopMatSaturateFP8,
+++	SoftWmmaMulAddF32,
+++	SoftWmmaMulAddDot2,
+++	SoftWmmaMulAddInt8,
+++	SoftWmmaAccToB,
+++	SoftWmmaBToAcc,
+++	SoftWmmaFp8ToInt8B,
+++	SoftWmmaAccToInt8B,
+++	SoftWmmaInt8BToAcc,
+++	SoftWmmaInt8BToFp8,
++ 	ByteAddressMask,
++ 	UDiv,
++ 	UMod,
+diff --git a/apps/pengvin/src/setup/rr/resources.hpp b/apps/pengvin/src/setup/rr/resources.hpp
+index a59cc30..e1e1f16 100644
+--- a/apps/pengvin/src/setup/rr/resources.hpp
++++ b/apps/pengvin/src/setup/rr/resources.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "pipeline.hpp"
+ #include <algorithm>
++#include <cmath>
+ #include <cstring>
+ #include <deque>
+ #include <memory>
+@@ -54,6 +55,10 @@ struct Resource {
+     VkImage image{};
+     VkImageView view{};
+     Bytes upload;
++    bool isWeightBuffer{};
++    static constexpr u32 kWeightInt8Offset = 1048576u;
++    static constexpr u32 kWeightScaleOffset = 2097152u;
++    static constexpr u32 kWeightBufferSize = 3145728u;
+     static constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 
+     Resource(const void *methods, Device *owner, VkDevice device, ResourceDesc desc)
+@@ -66,12 +71,13 @@ struct Resource {
+         vkFreeMemory(device, memory, nullptr);
+     }
+ 
+-    void allocate(const VkPhysicalDeviceMemoryProperties &types, bool staging) {
++    void allocate(const VkPhysicalDeviceMemoryProperties &types, bool staging, bool int8Weights = false) {
+         VkMemoryRequirements req{};
+         if (desc.dimension == 1) {
+             if (staging) upload.resize(desc.width);
++            isWeightBuffer = int8Weights && !staging && desc.width >= 500000 && desc.width <= kWeightInt8Offset;
+             VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+-            info.size = desc.width;
++            info.size = isWeightBuffer ? kWeightBufferSize : desc.width;
+             info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+             check(vkCreateBuffer(device, &info, nullptr, &buffer), "create buffer");
+@@ -129,12 +135,48 @@ inline void update(VkCommandBuffer cmd, VkBuffer buffer, u64 offset, const uint8
+     }
+ }
+ 
++inline float decodeFp8E4M3(uint8_t b) noexcept {
++    float s = (b & 0x80u) ? -1.0f : 1.0f;
++    int e = (b >> 3) & 0xf;
++    int m = b & 0x7;
++    if (e == 15 && m == 7) return 0.0f;
++    if (e == 0) return s * (float(m) * (1.0f / 8.0f)) * (1.0f / 64.0f);
++    return s * (1.0f + float(m) * (1.0f / 8.0f)) * std::ldexp(1.0f, e - 7);
++}
++
+ struct Copy {
+     Resource *src, *dst;
+     u64 srcOffset, dstOffset, size;
+     void record(VkCommandBuffer cmd) const {
+         if (dst->buffer) {
+-            update(cmd, dst->buffer, dstOffset, src->upload.data() + srcOffset, size);
++            const uint8_t *raw = src->upload.data() + srcOffset;
++            update(cmd, dst->buffer, dstOffset, raw, size);
++            if (dst->isWeightBuffer && (dstOffset % 16 == 0) && (size % 16 == 0) &&
++                dstOffset + size <= Resource::kWeightInt8Offset) {
++                std::vector<uint8_t> qbuf(size);
++                std::vector<float> sbuf(size >> 4);
++                for (u64 off = 0; off < size; off += 16) {
++                    float vals[16];
++                    float amax = 0.0f;
++                    for (u32 k = 0; k < 16; ++k) {
++                        vals[k] = decodeFp8E4M3(raw[off + k]);
++                        float av = std::fabs(vals[k]);
++                        if (av > amax) amax = av;
++                    }
++                    float scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
++                    float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
++                    sbuf[off >> 4] = scale;
++                    for (u32 k = 0; k < 16; ++k) {
++                        int qi = int(std::lrint(vals[k] * inv));
++                        if (qi < -127) qi = -127;
++                        if (qi > 127) qi = 127;
++                        qbuf[off + k] = static_cast<uint8_t>(static_cast<int8_t>(qi));
++                    }
++                }
++                update(cmd, dst->buffer, Resource::kWeightInt8Offset + dstOffset, qbuf.data(), size);
++                update(cmd, dst->buffer, Resource::kWeightScaleOffset + (dstOffset >> 2),
++                       reinterpret_cast<const uint8_t *>(sbuf.data()), sbuf.size() * sizeof(float));
++            }
+         } else {
+             update(cmd, src->buffer, 0, src->upload.data() + srcOffset, size);
+             barrier(cmd);
+@@ -159,7 +201,10 @@ struct Commands {
+     Resource *uniforms{};
+     u64 begin = UINT64_MAX, end = 0;
+ 
+-    void record(VkCommandBuffer cmd, PFN_vkCmdPushDescriptorSetKHR push, VkSampler sampler) const {
++    void record(VkCommandBuffer cmd, PFN_vkCmdPushDescriptorSetKHR push, VkSampler sampler,
++                VkQueryPool qpool = VK_NULL_HANDLE, u32 *qidx = nullptr, u32 qmax = 0,
++                std::vector<std::string> *labels = nullptr,
++                std::vector<std::array<u32, 3>> *dims = nullptr) const {
+         for (const auto &copy : copies)
+             copy.record(cmd);
+         update(cmd, uniforms->buffer, begin, uniforms->upload.data() + begin, end - begin);
+@@ -183,8 +228,17 @@ struct Commands {
+                 }
+             }
+             barrier(cmd);
++            bool stamped = qpool && qidx && (*qidx + 2 <= qmax);
++            if (stamped) {
++                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, (*qidx)++);
++                if (labels) labels->push_back(job.pass->name);
++                if (dims) dims->push_back({job.x, job.y, job.z});
++            }
+             descriptors.bind(cmd, push, *job.pass);
+             vkCmdDispatch(cmd, job.x, job.y, job.z);
++            if (stamped) {
++                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool, (*qidx)++);
++            }
+         }
+         barrier(cmd);
+     }
+diff --git a/crates/pengvin-gpu/src/external/rr.rs b/crates/pengvin-gpu/src/external/rr.rs
+index 2d38727..3c5054c 100644
+--- a/crates/pengvin-gpu/src/external/rr.rs
++++ b/crates/pengvin-gpu/src/external/rr.rs
+@@ -442,14 +442,17 @@ impl Effect {
+         let part = self.part;
+         let ctx = backend::get().ok_or("Vulkan device unavailable")?.ctx;
+         let e = &ctx.extensions;
++        let rdna2_enabled = std::env::var_os("PENGVIN_RR_RDNA2")
++            .is_none_or(|v| v != "0");
++        let native_ok = e.fp8_cooperative_matrix && e.dlss_matrix;
++        let soft_ok = rdna2_enabled && e.dlss_basic;
+         if ctx.vendor_id != 0x1002
+-            || !e.fp8_cooperative_matrix
+-            || !e.dlss_matrix
++            || (!native_ok && !soft_ok)
+             || !e.push_descriptor
+             || !e.compute_derivative_groups[0]
+             || !ctx.subgroup_size_control
+         {
+-            return Err("Requires RDNA 4 with FP8 cooperative matrices, linear derivatives, subgroup size control and push descriptors".into());
++            return Err("Requires RDNA 4 with FP8 cooperative matrices (or RDNA 2/3 unless PENGVIN_RR_RDNA2=0), linear derivatives, subgroup size control and push descriptors".into());
+         }
+         let size = input.size;
+         if self.current.as_ref().is_none_or(|c| c.size != size) {
